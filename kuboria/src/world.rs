@@ -3,7 +3,7 @@
 use crate::blocks::Block;
 use crate::noise::{hash3, Perlin};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Write;
 
 pub const CS: i32 = 16; // chunk size (x, z)
 pub const CH: i32 = 128; // chunk height
@@ -396,8 +396,13 @@ impl World {
         }
     }
 
-    pub fn save(&self, path: &str, player: [f32; 5], time: f32) -> std::io::Result<()> {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    pub fn to_bytes(&self, player: [f32; 5], time: f32) -> Vec<u8> {
+        let mut f = Vec::with_capacity(64 + self.edits.len() * 11);
+        self.write_save(&mut f, player, time).expect("writing to a Vec cannot fail");
+        f
+    }
+
+    fn write_save(&self, f: &mut Vec<u8>, player: [f32; 5], time: f32) -> std::io::Result<()> {
         f.write_all(b"KUBO1")?;
         f.write_all(&self.seed.to_le_bytes())?;
         for v in player {
@@ -415,9 +420,7 @@ impl World {
     }
 
     /// Returns (world, player [x, y, z, yaw, pitch], time of day)
-    pub fn load(path: &str) -> std::io::Result<(World, [f32; 5], f32)> {
-        let mut data = Vec::new();
-        std::fs::File::open(path)?.read_to_end(&mut data)?;
+    pub fn from_bytes(data: &[u8]) -> std::io::Result<(World, [f32; 5], f32)> {
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad save file");
         if data.len() < 5 + 8 + 20 + 4 + 4 || &data[0..5] != b"KUBO1" {
             return Err(bad());
@@ -465,16 +468,13 @@ mod tests {
         w.load_chunk(0, 0);
         w.set(5, 60, 5, Block::Brick);
         w.set(1, 1, 1, Block::Air);
-        let path = std::env::temp_dir().join("kuboria_test.dat");
-        let path = path.to_str().unwrap();
-        w.save(path, [1.0, 2.0, 3.0, 0.5, -0.2], 0.3).unwrap();
-        let (mut w2, p, t) = World::load(path).unwrap();
+        let bytes = w.to_bytes([1.0, 2.0, 3.0, 0.5, -0.2], 0.3);
+        let (mut w2, p, t) = World::from_bytes(&bytes).unwrap();
         assert_eq!(w2.seed, 1234);
         assert_eq!(p, [1.0, 2.0, 3.0, 0.5, -0.2]);
         assert!((t - 0.3).abs() < 1e-6);
         w2.load_chunk(0, 0);
         assert_eq!(w2.get(5, 60, 5), Block::Brick);
         assert_eq!(w2.get(1, 1, 1), Block::Air);
-        std::fs::remove_file(path).ok();
     }
 }

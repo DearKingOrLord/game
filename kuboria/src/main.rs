@@ -6,16 +6,18 @@ mod mesher;
 mod noise;
 mod player;
 mod render;
+mod storage;
+mod touch;
 mod world;
 
 use blocks::{tile, Block, Shape};
 use macroquad::prelude::*;
 use player::{raycast, Input, Player};
 use render::{FrameParams, Renderer};
-use std::time::Instant;
+use macroquad::miniquad::date;
+use touch::{Button, TouchControls};
 use world::{chunk_of, World, CH, CS, SEA, SECTIONS};
 
-const SAVE_PATH: &str = "kuboria_world.dat";
 const DAY_LENGTH: f32 = 600.0; // seconds for a full day/night cycle
 const REACH: f32 = 6.0;
 
@@ -24,7 +26,7 @@ fn window_conf() -> Conf {
         window_title: "Kuboria".to_owned(),
         window_width: 1280,
         window_height: 720,
-        sample_count: 4,
+        sample_count: if cfg!(target_arch = "wasm32") { 1 } else { 4 },
         ..Default::default()
     }
 }
@@ -54,6 +56,8 @@ struct Game {
     message: Option<(String, f32)>,
     spawn: Vec3,
     draw_calls: usize,
+    touch: TouchControls,
+    autosave_timer: f32,
 }
 
 fn find_spawn(world: &World) -> Vec3 {
@@ -84,7 +88,7 @@ impl Game {
         let atlas_tex = Texture2D::from_rgba8(size, size, &atlas.pixels);
         atlas_tex.set_filter(FilterMode::Nearest);
 
-        let loaded = if new_world { None } else { World::load(SAVE_PATH).ok() };
+        let loaded = if new_world { None } else { storage::load().and_then(|d| World::from_bytes(&d).ok()) };
         let (world, player, time_of_day, msg) = match loaded {
             Some((w, p, t)) => {
                 let mut pl = Player::new(vec3(p[0], p[1], p[2]));
@@ -93,10 +97,7 @@ impl Game {
                 (w, pl, t, "World loaded".to_string())
             }
             None => {
-                let seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(42);
+                let seed = noise::hash64((date::now() * 1000.0) as u64);
                 let w = World::new(seed);
                 let spawn = find_spawn(&w);
                 (w, Player::new(spawn), 0.08, format!("New world, seed {}", seed))
@@ -122,7 +123,7 @@ impl Game {
             selected: 0,
             screen: Screen::Playing,
             time_of_day,
-            render_dist: 8,
+            render_dist: if cfg!(target_arch = "wasm32") { 6 } else { 8 },
             show_debug: false,
             show_help: 12.0,
             mining: None,
@@ -131,6 +132,8 @@ impl Game {
             message: Some((msg, 4.0)),
             spawn,
             draw_calls: 0,
+            touch: TouchControls::default(),
+            autosave_timer: 0.0,
         };
         // generate the area around the player before the first frame
         let (pcx, pcz) = chunk_of(g.player.pos.x.floor() as i32, g.player.pos.z.floor() as i32);
@@ -146,17 +149,28 @@ impl Game {
 
     fn save(&mut self) {
         let p = &self.player;
-        let r = self.world.save(SAVE_PATH, [p.pos.x, p.pos.y, p.pos.z, p.yaw, p.pitch], self.time_of_day);
+        let data = self.world.to_bytes([p.pos.x, p.pos.y, p.pos.z, p.yaw, p.pitch], self.time_of_day);
+        self.autosave_timer = 0.0;
         self.message = Some((
-            match r {
-                Ok(()) => format!("Saved to {}", SAVE_PATH),
+            match storage::save(&data) {
+                Ok(()) => format!("Saved to {}", storage::location()),
                 Err(e) => format!("Save failed: {}", e),
             },
             3.0,
         ));
     }
 
+    /// Autosave without a message on screen.
+    fn save_quiet(&mut self) {
+        let p = &self.player;
+        let data = self.world.to_bytes([p.pos.x, p.pos.y, p.pos.z, p.yaw, p.pitch], self.time_of_day);
+        self.autosave_timer = 0.0;
+        let _ = storage::save(&data);
+    }
+
     fn set_grab(&mut self, grab: bool) {
+        // on touch screens there is no cursor to capture
+        let grab = grab && !self.touch.active;
         set_cursor_grab(grab);
         show_mouse(!grab);
         self.last_mouse = Vec2::from(mouse_position());
@@ -164,7 +178,7 @@ impl Game {
 
     /// Generate, mesh and unload chunks within a time budget.
     fn stream_chunks(&mut self) {
-        let start = Instant::now();
+        let start = date::now();
         let budget = 0.010; // seconds per frame
         let (pcx, pcz) = chunk_of(self.player.pos.x.floor() as i32, self.player.pos.z.floor() as i32);
         let r = self.render_dist;
@@ -179,7 +193,7 @@ impl Game {
         }
         missing.sort();
         for (_, cx, cz) in missing {
-            if start.elapsed().as_secs_f32() > budget * 0.5 {
+            if (date::now() - start) as f32 > budget * 0.5 {
                 break;
             }
             self.world.load_chunk(cx, cz);
@@ -195,7 +209,7 @@ impl Game {
             .collect();
         to_mesh.sort();
         for (_, cx, cz) in to_mesh {
-            if start.elapsed().as_secs_f32() > budget {
+            if (date::now() - start) as f32 > budget {
                 break;
             }
             let ready = (-1..=1).all(|dz| (-1..=1).all(|dx| self.world.is_loaded(cx + dx, cz + dz)));
@@ -227,11 +241,27 @@ impl Game {
     }
 
     fn handle_input(&mut self, dt: f32) {
+        self.touch.update(self.screen == Screen::Playing);
+        if self.touch.pressed(Button::Menu) {
+            self.screen = Screen::Paused;
+            self.save_quiet();
+        }
+        if self.touch.pressed(Button::Blocks) {
+            self.screen = Screen::Inventory;
+        }
+        if self.touch.pressed(Button::Fly) {
+            self.player.flying = !self.player.flying;
+            self.player.vel.y = 0.0;
+        }
+        if let Some(slot) = self.touch.tapped_slot {
+            self.selected = slot;
+        }
         if is_key_pressed(KeyCode::Escape) {
             match self.screen {
                 Screen::Playing => {
                     self.screen = Screen::Paused;
                     self.set_grab(false);
+                    self.save_quiet();
                 }
                 _ => {
                     self.screen = Screen::Playing;
@@ -290,9 +320,18 @@ impl Game {
 
         let mut input = Input { forward: 0.0, strafe: 0.0, jump: false, sneak: false, sprint: false };
         if self.screen == Screen::Playing {
-            let sens = 0.0026;
-            self.player.yaw += md.x * sens;
-            self.player.pitch = (self.player.pitch - md.y * sens).clamp(-1.55, 1.55);
+            let (look, sens) = if self.touch.active {
+                (self.touch.look_delta, 0.0065)
+            } else {
+                (md, 0.0026)
+            };
+            self.player.yaw += look.x * sens;
+            self.player.pitch = (self.player.pitch - look.y * sens).clamp(-1.55, 1.55);
+
+            let (ts, tf, tsprint) = self.touch.movement();
+            input.strafe += ts;
+            input.forward += tf;
+            input.sprint = tsprint;
 
             if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
                 input.forward += 1.0;
@@ -306,9 +345,9 @@ impl Game {
             if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
                 input.strafe -= 1.0;
             }
-            input.jump = is_key_down(KeyCode::Space);
-            input.sneak = is_key_down(KeyCode::LeftShift);
-            input.sprint = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::R);
+            input.jump = is_key_down(KeyCode::Space) || self.touch.held(Button::Jump);
+            input.sneak = is_key_down(KeyCode::LeftShift) || self.touch.held(Button::Down);
+            input.sprint |= is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::R);
             if is_key_pressed(KeyCode::F) {
                 self.player.flying = !self.player.flying;
                 self.player.vel.y = 0.0;
@@ -330,14 +369,25 @@ impl Game {
         } else {
             self.mining = None;
         }
+
+        self.autosave_timer += dt;
+        if self.autosave_timer > 60.0 {
+            self.save_quiet();
+        }
     }
 
     fn interact(&mut self, dt: f32) {
         let hit = raycast(&self.world, self.player.eye(), self.player.look_dir(), REACH);
         self.place_cooldown -= dt;
 
+        // with a touch screen the simulated mouse is ignored; on-screen buttons are used instead
+        let mouse = !self.touch.active;
+        let break_down = (mouse && is_mouse_button_down(MouseButton::Left)) || self.touch.held(Button::Break);
+        let place_pressed = (mouse && is_mouse_button_pressed(MouseButton::Right)) || self.touch.pressed(Button::Place);
+        let place_down = (mouse && is_mouse_button_down(MouseButton::Right)) || self.touch.held(Button::Place);
+
         // breaking
-        if is_mouse_button_down(MouseButton::Left) {
+        if break_down {
             if let Some(h) = &hit {
                 let b = self.world.get(h.block.0, h.block.1, h.block.2);
                 let hardness = b.hardness();
@@ -363,10 +413,10 @@ impl Game {
         }
 
         // placing
-        if is_mouse_button_pressed(MouseButton::Right) {
+        if place_pressed {
             self.place_cooldown = 0.0;
         }
-        if is_mouse_button_down(MouseButton::Right) && self.place_cooldown <= 0.0 {
+        if place_down && self.place_cooldown <= 0.0 {
             if let Some(h) = &hit {
                 let (x, y, z) = h.before;
                 let cur = self.world.get(x, y, z);
@@ -383,7 +433,7 @@ impl Game {
         }
 
         // pick block
-        if is_mouse_button_pressed(MouseButton::Middle) {
+        if mouse && is_mouse_button_pressed(MouseButton::Middle) {
             if let Some(h) = &hit {
                 let b = self.world.get(h.block.0, h.block.1, h.block.2);
                 if b != Block::Bedrock {
@@ -541,21 +591,26 @@ impl Game {
             draw_rectangle(w / 2.0 - 1.0, h / 2.0 - 9.0, 2.0, 18.0, c);
         }
         // hotbar
-        let slot = 50.0;
-        let x0 = w / 2.0 - slot * 4.5;
-        let y0 = h - slot - 10.0;
+        let (x0, y0, slot) = touch::hotbar_layout();
+        let pad = slot * 0.16;
         draw_rectangle(x0 - 4.0, y0 - 4.0, slot * 9.0 + 8.0, slot + 8.0, Color::new(0.0, 0.0, 0.0, 0.45));
         for i in 0..9 {
             let x = x0 + i as f32 * slot;
             draw_rectangle_lines(x, y0, slot, slot, 2.0, Color::new(0.6, 0.6, 0.6, 0.8));
-            self.draw_icon(self.hotbar[i], x + 8.0, y0 + 8.0, slot - 16.0);
-            draw_text(&format!("{}", i + 1), x + 3.0, y0 + 13.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.6));
+            self.draw_icon(self.hotbar[i], x + pad, y0 + pad, slot - pad * 2.0);
+            if !self.touch.active {
+                draw_text(&format!("{}", i + 1), x + 3.0, y0 + 13.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.6));
+            }
         }
         let sx = x0 + self.selected as f32 * slot;
         draw_rectangle_lines(sx - 3.0, y0 - 3.0, slot + 6.0, slot + 6.0, 4.0, WHITE);
         let name = self.hotbar[self.selected].name();
         let tw = measure_text(name, None, 24, 1.0).width;
         draw_text(name, w / 2.0 - tw / 2.0, y0 - 14.0, 24.0, WHITE);
+
+        if self.touch.active && self.screen == Screen::Playing {
+            self.touch.draw(self.player.flying);
+        }
 
         if let Some((msg, t)) = &mut self.message {
             *t -= dt;
@@ -590,14 +645,24 @@ impl Game {
 
         if self.show_help > 0.0 && self.screen == Screen::Playing {
             self.show_help -= dt;
-            let lines = [
-                "WASD - move   Mouse - look   Space - jump/swim   Shift - sneak",
-                "Ctrl or R - sprint   F - fly   LMB - break   RMB - place   MMB - pick",
-                "1-9 / wheel - hotbar   E - blocks   Esc - menu   F5 - save",
-                "F3 - debug   +/- - render distance   F1 - toggle this help",
-            ];
+            let lines: &[&str] = if self.touch.active {
+                &[
+                    "Left side: move (push far to run)",
+                    "Right side: drag to look",
+                    "BREAK - hold, PLACE - tap, tap hotbar to pick",
+                    "FLY, E - blocks, || - menu & save",
+                ]
+            } else {
+                &[
+                    "WASD - move   Mouse - look   Space - jump/swim   Shift - sneak",
+                    "Ctrl or R - sprint   F - fly   LMB - break   RMB - place   MMB - pick",
+                    "1-9 / wheel - hotbar   E - blocks   Esc - menu   F5 - save",
+                    "F3 - debug   +/- - render distance   F1 - toggle this help",
+                ]
+            };
             let y = if self.show_debug { 200.0 } else { 10.0 };
-            draw_rectangle(4.0, y, 640.0, 100.0, Color::new(0.0, 0.0, 0.0, 0.45));
+            let bw = lines.iter().map(|l| measure_text(l, None, 20, 1.0).width).fold(0.0, f32::max) + 20.0;
+            draw_rectangle(4.0, y, bw, 100.0, Color::new(0.0, 0.0, 0.0, 0.45));
             for (i, l) in lines.iter().enumerate() {
                 draw_text(l, 12.0, y + 24.0 + i as f32 * 22.0, 20.0, WHITE);
             }
@@ -614,20 +679,30 @@ impl Game {
             Screen::Paused => {
                 draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.55));
                 let title = "Game Paused";
-                let tw = measure_text(title, None, 48, 1.0).width;
-                draw_text(title, w / 2.0 - tw / 2.0, h / 2.0 - 120.0, 48.0, WHITE);
-                let buttons = ["Back to Game", "Save World", "New World", "Save and Quit"];
+                let web = cfg!(target_arch = "wasm32");
+                let buttons: &[&str] = if web {
+                    &["Back to Game", "Save World", "New World"]
+                } else {
+                    &["Back to Game", "Save World", "New World", "Save and Quit"]
+                };
+                let bh = (h * 0.11).min(46.0);
+                let gap = bh * 1.25;
+                let total = gap * buttons.len() as f32;
+                let top = (h - total) / 2.0 + bh * 0.4;
+                let ts = (bh * 1.0).min(48.0);
+                let tw = measure_text(title, None, ts as u16, 1.0).width;
+                draw_text(title, w / 2.0 - tw / 2.0, top - bh * 0.6, ts, WHITE);
                 let mut result = false;
                 for (i, label) in buttons.iter().enumerate() {
-                    let bw = 320.0;
-                    let bh = 46.0;
+                    let bw = (w * 0.7).min(320.0);
                     let bx = w / 2.0 - bw / 2.0;
-                    let by = h / 2.0 - 70.0 + i as f32 * 58.0;
+                    let by = top + i as f32 * gap;
                     let hover = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
                     draw_rectangle(bx, by, bw, bh, if hover { Color::new(0.45, 0.5, 0.7, 0.95) } else { Color::new(0.25, 0.25, 0.3, 0.95) });
                     draw_rectangle_lines(bx, by, bw, bh, 2.0, Color::new(0.0, 0.0, 0.0, 0.8));
-                    let lw = measure_text(label, None, 28, 1.0).width;
-                    draw_text(label, w / 2.0 - lw / 2.0, by + 31.0, 28.0, WHITE);
+                    let fs = bh * 0.6;
+                    let lw = measure_text(label, None, fs as u16, 1.0).width;
+                    draw_text(label, w / 2.0 - lw / 2.0, by + bh * 0.67, fs, WHITE);
                     if hover && clicked {
                         match i {
                             0 => {
@@ -653,30 +728,47 @@ impl Game {
                 draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.5));
                 let blocks = Block::placeable();
                 let cols = 9;
-                let cell = 56.0;
                 let rows = (blocks.len() + cols - 1) / cols;
+                let cell = 56.0f32.min((w - 60.0) / cols as f32).min((h - 140.0) / rows as f32);
                 let pw = cols as f32 * cell + 30.0;
-                let ph = rows as f32 * cell + 80.0;
+                let ph = rows as f32 * cell + 100.0;
                 let px = w / 2.0 - pw / 2.0;
-                let py = h / 2.0 - ph / 2.0 - 40.0;
+                let py = (h / 2.0 - ph / 2.0).max(4.0);
                 draw_rectangle(px, py, pw, ph, Color::new(0.75, 0.75, 0.78, 0.95));
                 draw_rectangle_lines(px, py, pw, ph, 3.0, Color::new(0.2, 0.2, 0.2, 1.0));
-                draw_text("Blocks - click to put in the selected hotbar slot", px + 15.0, py + 28.0, 22.0, Color::new(0.15, 0.15, 0.15, 1.0));
+                let title = "Blocks - choose one for the selected hotbar slot";
+                let tsize = (22.0f32).min(22.0 * (pw - 30.0) / measure_text(title, None, 22, 1.0).width);
+                draw_text(title, px + 15.0, py + 28.0, tsize, Color::new(0.15, 0.15, 0.15, 1.0));
+                // "Done" button
+                let (dw, dh) = (120.0, 34.0);
+                let (dx, dy) = (px + pw / 2.0 - dw / 2.0, py + ph - dh - 10.0);
+                let dhover = mx >= dx && mx <= dx + dw && my >= dy && my <= dy + dh;
+                draw_rectangle(dx, dy, dw, dh, if dhover { Color::new(0.45, 0.5, 0.7, 1.0) } else { Color::new(0.3, 0.3, 0.35, 1.0) });
+                let dwid = measure_text("Done", None, 24, 1.0).width;
+                draw_text("Done", dx + dw / 2.0 - dwid / 2.0, dy + 24.0, 24.0, WHITE);
+                if dhover && clicked {
+                    self.screen = Screen::Playing;
+                    self.set_grab(true);
+                }
                 let mut hover_name = None;
                 for (i, b) in blocks.iter().enumerate() {
                     let x = px + 15.0 + (i % cols) as f32 * cell;
-                    let y = py + 45.0 + (i / cols) as f32 * cell;
+                    let y = py + 40.0 + (i / cols) as f32 * cell;
                     let hover = mx >= x && mx <= x + cell && my >= y && my <= y + cell;
                     draw_rectangle(x + 2.0, y + 2.0, cell - 4.0, cell - 4.0, if hover { Color::new(1.0, 1.0, 1.0, 0.6) } else { Color::new(0.45, 0.45, 0.48, 1.0) });
-                    self.draw_icon(*b, x + 10.0, y + 10.0, cell - 20.0);
+                    self.draw_icon(*b, x + cell * 0.18, y + cell * 0.18, cell * 0.64);
                     if hover {
                         hover_name = Some(b.name());
                         if clicked {
                             self.hotbar[self.selected] = *b;
+                            if self.touch.active {
+                                // on phones go straight back to the game
+                                self.screen = Screen::Playing;
+                            }
                         }
                     }
                 }
-                if let Some(n) = hover_name {
+                if let Some(n) = hover_name.filter(|_| !self.touch.active) {
                     draw_rectangle(mx + 12.0, my - 26.0, measure_text(n, None, 22, 1.0).width + 12.0, 28.0, Color::new(0.1, 0.05, 0.2, 0.9));
                     draw_text(n, mx + 18.0, my - 6.0, 22.0, WHITE);
                 }

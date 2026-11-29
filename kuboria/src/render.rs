@@ -17,8 +17,8 @@ uniform highp vec4 cam;
 uniform highp vec4 fog;
 uniform highp vec4 params;
 
-varying lowp vec2 uv;
-varying lowp vec3 col;
+varying highp vec2 uv;
+varying mediump vec3 col;
 varying highp float fogf;
 
 void main() {
@@ -37,8 +37,8 @@ precision highp float;
 #else
 precision mediump float;
 #endif
-varying lowp vec2 uv;
-varying lowp vec3 col;
+varying highp vec2 uv;
+varying mediump vec3 col;
 varying highp float fogf;
 
 uniform sampler2D tex;

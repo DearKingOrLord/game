@@ -475,14 +475,21 @@ impl Game {
             fog_start = 2.0;
             fog_end = 24.0;
         }
-        let fov = if self.player.sprinting { 78.0 } else { 70.0 };
+        // Vertical field of view, but never wider than ~100 degrees horizontally:
+        // on very wide screens (phones in landscape) a fixed vertical FOV stretches the edges.
+        let base_fov: f32 = if self.player.sprinting { 78.0 } else { 70.0 };
+        let aspect = screen_width() / screen_height().max(1.0);
+        let max_hfov: f32 = if self.player.sprinting { 108.0 } else { 100.0 };
+        let fov_cap = 2.0 * ((max_hfov.to_radians() / 2.0).tan() / aspect).atan();
+        let fov = base_fov.to_radians().min(fov_cap);
         let cam = Camera3D {
             position: eye,
             target: eye + dir,
             up: Vec3::Y,
-            fovy: f32::to_radians(fov),
-            z_near: 0.05,
-            z_far: 1000.0,
+            fovy: fov,
+            // a tight near/far range keeps depth precise on phones with 16-bit depth buffers
+            z_near: 0.1,
+            z_far: 400.0,
             ..Default::default()
         };
         let view_proj = cam.matrix();
@@ -504,10 +511,10 @@ impl Game {
         set_camera(&cam);
         // sun and moon
         if !underwater {
-            let sun = eye + sun_dir * 400.0;
-            draw_cube(sun, vec3(40.0, 40.0, 40.0), None, Color::new(1.0, 0.95, 0.7, 1.0));
-            let moon = eye - sun_dir * 400.0;
-            draw_cube(moon, vec3(22.0, 22.0, 22.0), None, Color::new(0.78, 0.82, 0.92, 1.0));
+            let sun = eye + sun_dir * 300.0;
+            draw_cube(sun, vec3(30.0, 30.0, 30.0), None, Color::new(1.0, 0.95, 0.7, 1.0));
+            let moon = eye - sun_dir * 300.0;
+            draw_cube(moon, vec3(17.0, 17.0, 17.0), None, Color::new(0.78, 0.82, 0.92, 1.0));
         }
         // clouds
         let cloud_y = 112.0;
@@ -518,8 +525,8 @@ impl Game {
         let cseed = self.world.seed ^ 0xC10D;
         let cl = 0.12 + 0.88 * (daylight - 0.18) / 0.82;
         let cloud_col = Color::new(cl, cl, cl * 1.02 + 0.03, 0.8);
-        for dz in -18..=18 {
-            for dx in -18..=18 {
+        for dz in -14..=14 {
+            for dx in -14..=14 {
                 let (gx, gz) = (ccx + dx, ccz + dz);
                 if noise::hash3(cseed, gx / 3, 0, gz / 3) > 0.55 && noise::hash3(cseed, gx, 1, gz) > 0.25 {
                     let c = vec3(gx as f32 * cell + cell / 2.0 + drift, cloud_y, gz as f32 * cell + cell / 2.0);

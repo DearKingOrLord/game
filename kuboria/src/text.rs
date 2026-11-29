@@ -25,11 +25,19 @@ pub fn draw(text: &str, x: f32, y: f32, size: f32, color: Color) {
             text,
             x,
             y,
-            TextParams { font, font_size: size.round().max(1.0) as u16, color, ..Default::default() },
+            TextParams {
+                font,
+                // render glyphs at device resolution so text stays sharp on high-res screens
+                font_size: (size * crate::ui::dpi()).round().max(1.0) as u16,
+                font_scale: 1.0 / crate::ui::dpi(),
+                color,
+                ..Default::default()
+            },
         );
     });
 }
 
 pub fn measure(text: &str, size: u16) -> TextDimensions {
-    with_font(|font| measure_text(text, font, size.max(1), 1.0))
+    let d = crate::ui::dpi();
+    with_font(|font| measure_text(text, font, ((size.max(1) as f32) * d).round() as u16, 1.0 / d))
 }

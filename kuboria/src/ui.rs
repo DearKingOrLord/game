@@ -7,6 +7,32 @@ use crate::mesher::tile_uv;
 use crate::text;
 use macroquad::prelude::*;
 
+/// Device pixels per interface pixel (above 1 on sharp screens with high-res rendering).
+pub fn dpi() -> f32 {
+    screen_dpi_scale().max(1.0)
+}
+
+/// Screen size in interface pixels (macroquad already reports logical pixels;
+/// only raw touch positions are in device pixels).
+pub fn sw() -> f32 {
+    screen_width()
+}
+
+pub fn sh() -> f32 {
+    screen_height()
+}
+
+pub fn mouse() -> (f32, f32) {
+    mouse_position()
+}
+
+/// Switches drawing to interface coordinates (top-left origin, interface pixels).
+pub fn begin_ui() {
+    // like Camera2D::from_display_rect, but with y pointing down
+    let (w, h) = (sw(), sh());
+    set_camera(&Camera2D { target: vec2(w / 2.0, h / 2.0), zoom: vec2(2.0 / w, 2.0 / h), ..Default::default() });
+}
+
 pub const PANEL: Color = Color::new(0.76, 0.74, 0.70, 0.97);
 pub const PANEL_TEXT: Color = Color::new(0.22, 0.2, 0.18, 1.0);
 
@@ -29,7 +55,7 @@ pub fn slot_bg(r: Rect, highlight: bool) {
 }
 
 pub fn mouse_in(r: Rect) -> bool {
-    let (mx, my) = mouse_position();
+    let (mx, my) = mouse();
     r.contains(vec2(mx, my))
 }
 
@@ -114,6 +140,23 @@ pub fn draw_item(atlas: &Texture2D, item: Item, x: f32, y: f32, size: f32) {
     }
 }
 
+/// A single atlas tile drawn with a color tint.
+pub fn draw_icon_tinted(atlas: &Texture2D, tile_id: u16, r: Rect, color: Color) {
+    let (u, v, s) = tile_uv(tile_id);
+    let px = ATLAS as f32;
+    draw_texture_ex(
+        atlas,
+        r.x,
+        r.y,
+        color,
+        DrawTextureParams {
+            dest_size: Some(vec2(r.w, r.h)),
+            source: Some(Rect::new(u * px, v * px, s * px, s * px)),
+            ..Default::default()
+        },
+    );
+}
+
 /// Item icon plus count and durability bar.
 pub fn draw_stack(atlas: &Texture2D, st: &Stack, r: Rect) {
     let pad = r.w * 0.12;
@@ -137,7 +180,7 @@ pub fn draw_stack(atlas: &Texture2D, st: &Stack, r: Rect) {
 pub fn tooltip(t: &str, x: f32, y: f32) {
     let m = text::measure(t, 18);
     let r = Rect::new(x + 12.0, y - 26.0, m.width + 12.0, 26.0);
-    let r = Rect::new(r.x.min(screen_width() - r.w - 4.0), r.y.max(4.0), r.w, r.h);
+    let r = Rect::new(r.x.min(sw() - r.w - 4.0), r.y.max(4.0), r.w, r.h);
     draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.12, 0.05, 0.2, 0.94));
     draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, Color::new(0.35, 0.15, 0.6, 1.0));
     text::draw(t, r.x + 6.0, r.y + 19.0, 18.0, WHITE);

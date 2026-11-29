@@ -95,6 +95,10 @@ pub struct PlayerSave {
     pub selected: u8,
     pub inventory: Inventory,
     pub time: f32,
+    /// dimension the player is in (0 overworld, 1 underworld)
+    pub dim: u8,
+    /// the dimension the player is not in
+    pub other: Option<World>,
 }
 
 struct W(Vec<u8>);
@@ -176,9 +180,9 @@ impl<'a> R<'a> {
     }
 }
 
-pub fn save(world: &World, p: &PlayerSave) -> Vec<u8> {
+pub fn save(world: &World, p: &PlayerSave, other: Option<&World>) -> Vec<u8> {
     let mut w = W(Vec::with_capacity(4096 + world.edits.len() * 11));
-    w.0.extend_from_slice(b"KUBO2");
+    w.0.extend_from_slice(b"KUBO3");
     w.0.extend_from_slice(&world.seed.to_le_bytes());
     w.f32(p.time);
     w.vec3(p.pos);
@@ -193,6 +197,23 @@ pub fn save(world: &World, p: &PlayerSave) -> Vec<u8> {
     for s in &p.inventory.slots {
         w.slot(s);
     }
+    for s in &p.inventory.armor {
+        w.slot(s);
+    }
+    w.u8(p.dim);
+    write_world(&mut w, world);
+    // the other dimension, if the player has visited it
+    match other {
+        Some(o) => {
+            w.u8(1);
+            write_world(&mut w, o);
+        }
+        None => w.u8(0),
+    }
+    w.0
+}
+
+fn write_world(w: &mut W, world: &World) {
     w.u32(world.edits.len() as u32);
     for (&(x, y, z), &b) in &world.edits {
         w.i32(x);
@@ -224,7 +245,6 @@ pub fn save(world: &World, p: &PlayerSave) -> Vec<u8> {
             }
         }
     }
-    w.0
 }
 
 pub fn load(data: &[u8]) -> Res<(World, PlayerSave)> {
@@ -246,10 +266,13 @@ pub fn load(data: &[u8]) -> Res<(World, PlayerSave)> {
                 selected: 0,
                 inventory: Inventory::new(),
                 time,
+                dim: 0,
+                other: None,
             },
         ));
     }
-    if !data.starts_with(b"KUBO2") {
+    let v3 = data.starts_with(b"KUBO3");
+    if !data.starts_with(b"KUBO2") && !v3 {
         return Err("unknown save format".into());
     }
     let mut r = R { d: data, p: 5 };
@@ -268,7 +291,23 @@ pub fn load(data: &[u8]) -> Res<(World, PlayerSave)> {
     for s in inventory.slots.iter_mut() {
         *s = r.slot()?;
     }
-    let mut world = World::new(seed);
+    let mut dim = 0;
+    if v3 {
+        for s in inventory.armor.iter_mut() {
+            *s = r.slot()?;
+        }
+        dim = r.u8()?.min(1);
+    }
+    let world = read_world(&mut r, seed, dim)?;
+    let other = if v3 && r.u8()? == 1 { Some(read_world(&mut r, seed, 1 - dim)?) } else { None };
+    Ok((
+        world,
+        PlayerSave { pos, yaw, pitch, health, hunger, spawn, mode, difficulty, selected, inventory, time, dim, other },
+    ))
+}
+
+fn read_world(r: &mut R, seed: u64, dim: u8) -> Res<World> {
+    let mut world = World::new_dim(seed, dim);
     let n = r.u32()?;
     for _ in 0..n {
         let x = r.i32()?;
@@ -303,10 +342,7 @@ pub fn load(data: &[u8]) -> Res<(World, PlayerSave)> {
         };
         world.block_entities.insert((x, y, z), be);
     }
-    Ok((
-        world,
-        PlayerSave { pos, yaw, pitch, health, hunger, spawn, mode, difficulty, selected, inventory, time },
-    ))
+    Ok(world)
 }
 
 #[cfg(test)]
@@ -316,7 +352,7 @@ mod tests {
 
     #[test]
     fn roundtrip_v2() {
-        let mut world = World::new(99);
+        let mut world = World::new_dim(99, 1);
         world.load_chunk(0, 0);
         world.set(3, 70, 3, Block::Chest);
         let mut chest = vec![None; 27];
@@ -336,8 +372,10 @@ mod tests {
             selected: 3,
             inventory: inv,
             time: 0.4,
+            dim: 1,
+            other: Some(World::new_dim(99, 0)),
         };
-        let bytes = save(&world, &p);
+        let bytes = save(&world, &p, p.other.as_ref());
         let (w2, p2) = load(&bytes).unwrap();
         assert_eq!(w2.seed, 99);
         assert_eq!(p2.mode, GameMode::Hardcore);
@@ -349,5 +387,8 @@ mod tests {
             _ => panic!("expected a chest"),
         }
         assert_eq!(w2.edits[&(3, 70, 3)], Block::Chest as u8);
+        assert_eq!(p2.dim, 1);
+        assert_eq!(w2.generator.dim, 1);
+        assert_eq!(p2.other.as_ref().unwrap().generator.dim, 0);
     }
 }

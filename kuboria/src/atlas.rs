@@ -498,6 +498,193 @@ impl Atlas {
                 ([0.0; 3], 0.0)
             }
         });
+
+        // ---- new blocks ----
+        self.sprite(TORCH, &[
+            "................",
+            "................",
+            "................",
+            ".......y........",
+            "......yOy.......",
+            "......OWO.......",
+            "......oOo.......",
+            ".......s........",
+            ".......s........",
+            ".......t........",
+            ".......s........",
+            ".......t........",
+            ".......s........",
+            ".......t........",
+            ".......s........",
+            ".......t........",
+        ], &[('y', 0xffe070), ('O', 0xffa020), ('W', 0xfff8d0), ('o', 0xd06010), ('s', 0x8a6436), ('t', 0x6b4a2b)]);
+        self.paint(LAVA, |x, y, r| {
+            let w = ((x as f32 * 0.9 + (y as f32 * 0.6).sin() * 2.0).sin() * 0.5 + 0.5) * 0.35;
+            let c = mix(rgb(0xc83a08), rgb(0xffb020), w + r * 0.2);
+            (c, 1.0)
+        });
+        self.paint(GLOWSTONE, |x, y, r| {
+            let cell = hash3(55, x as i32 / 3, y as i32 / 3, 0);
+            let edge = x % 3 == 0 || y % 3 == 0;
+            let c = if edge { rgb(0x8a6a2a) } else { mix(rgb(0xd8a040), rgb(0xfff0a0), cell) };
+            (scale(c, 0.9 + r * 0.15), 1.0)
+        });
+        self.paint(BED_TOP, |x, y, r| {
+            if y < 5 {
+                (scale(rgb(0xf2f0ea), 0.92 + r * 0.08), 1.0) // pillow
+            } else if x == 0 || x == 15 {
+                (rgb(0x6b2020), 1.0)
+            } else {
+                (scale(rgb(0xb8302c), 0.85 + r * 0.15 - if y % 4 == 0 { 0.08 } else { 0.0 }), 1.0)
+            }
+        });
+        self.paint(BED_SIDE, |x, y, r| {
+            if y < 6 {
+                ([0.0; 3], 0.0)
+            } else if y < 10 {
+                (scale(rgb(0xb8302c), 0.85 + r * 0.15), 1.0)
+            } else if (x < 3 || x > 12) || y < 12 {
+                (scale(rgb(0x8a6436), 0.85 + r * 0.15), 1.0)
+            } else {
+                ([0.0; 3], 0.0)
+            }
+        });
+        let metal = |a: &mut Atlas, t: u16, base: u32, hi: u32, lo: u32| {
+            a.paint(t, |x, y, r| {
+                let edge = x == 0 || y == 0 || x == 15 || y == 15;
+                let bevel = x == 1 || y == 1;
+                let c = if edge { rgb(lo) } else if bevel { rgb(hi) } else { scale(rgb(base), 0.94 + r * 0.1) };
+                (c, 1.0)
+            });
+        };
+        metal(self, IRON_BLOCK, 0xdcdcdc, 0xffffff, 0x8c8c8c);
+        metal(self, GOLD_BLOCK, 0xf2cf3a, 0xfff3a0, 0x9c7410);
+        metal(self, CRYSTAL_BLOCK, 0x3fd6cf, 0xb4fffa, 0x167a74);
+        self.paint(HELLSTONE, |x, y, r| {
+            let vein = hash3(66, x as i32 / 2, y as i32 / 2, 0) > 0.82;
+            let c = if vein { rgb(0x9a2a2a) } else { rgb(0x6e2424) };
+            (scale(c, 0.75 + r * 0.4), 1.0)
+        });
+        self.paint(ASH, |x, y, r| {
+            let ember = hash3(67, x as i32, y as i32, 0) > 0.97;
+            (if ember { rgb(0xe06a20) } else { scale(rgb(0x4a4240), 0.8 + r * 0.35) }, 1.0)
+        });
+        self.paint(GATE, |x, y, _| {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let d = (dx * dx + dy * dy).sqrt();
+            let a = dy.atan2(dx);
+            let swirl = ((a * 3.0 + d * 0.9).sin() * 0.5 + 0.5).powf(1.5);
+            let edge = x == 0 || y == 0 || x == 15 || y == 15;
+            let c = if edge { rgb(0x2a1a10) } else { mix(rgb(0x5a1060), rgb(0xff7a20), swirl) };
+            (c, 1.0)
+        });
+        self.sprite(HIDE, &[
+            "................",
+            "................",
+            "...bb......bb...",
+            "...bHHHHHHHHb...",
+            "....HhHHHHhH....",
+            "....HHHHHHHH....",
+            "...bHHHhHHHHb...",
+            "...bHHHHHHhHb...",
+            "....HHhHHHHH....",
+            "....HHHHHHHH....",
+            "...bHHHHhHHHb...",
+            "...bb......bb...",
+            "................",
+            "................",
+            "................",
+            "................",
+        ], &[('b', 0x5a3a20), ('H', 0x9a6a40), ('h', 0xb88a5a)]);
+        // armor: helmet, chestplate, leggings, boots x hide, iron, gold, crystal
+        let armor: [[&str; 16]; 4] = [
+            [
+                "................",
+                "................",
+                "................",
+                "....dhhhhhhd....",
+                "...dhHHHHHHhd...",
+                "...dh......hd...",
+                "...dh......hd...",
+                "...dd......dd...",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+            ],
+            [
+                "................",
+                "................",
+                "..ddd....ddd....",
+                "..dhhd..dhhd....",
+                "..dhHhddhHhd....",
+                "...dhHHHHhd.....",
+                "...dhhHHhhd.....",
+                "...dhhhhhhd.....",
+                "...dhhhhhhd.....",
+                "...dhhhhhhd.....",
+                "...dddddddd.....",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+            ],
+            [
+                "................",
+                "................",
+                "....dddddddd....",
+                "....dhHHHHhd....",
+                "....dhhhhhhd....",
+                "....dhhddhhd....",
+                "....dhd..dhd....",
+                "....dhd..dhd....",
+                "....dhd..dhd....",
+                "....dhd..dhd....",
+                "....ddd..ddd....",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+            ],
+            [
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+                "...ddd....ddd...",
+                "...dhd....dhd...",
+                "...dhd....dhd...",
+                "..dhHd....dHhd..",
+                "..dhhd....dhhd..",
+                "..dddd....dddd..",
+                "................",
+                "................",
+                "................",
+                "................",
+                "................",
+            ],
+        ];
+        let atiers = [
+            (0x9a6a40u32, 0xc49a6au32, 0x4a3020u32),
+            (0xd8d8d8, 0xffffff, 0x6c6c6c),
+            (0xf2cf3a, 0xfff3a0, 0x8c6410),
+            (0x3fd6cf, 0xa8fff8, 0x167a74),
+        ];
+        for (k, rows) in armor.iter().enumerate() {
+            for (t, &(h, hi, d)) in atiers.iter().enumerate() {
+                self.sprite(ARMOR + (k * 4 + t) as u16, rows, &[('h', h), ('H', hi), ('d', d)]);
+            }
+        }
+        self.sprite(ARMOR_ICON, &armor[1], &[('h', 0xd8d8d8), ('H', 0xffffff), ('d', 0x3a3a3a)]);
+        self.sprite(ARMOR_EMPTY, &armor[1], &[('h', 0x3a3434), ('H', 0x4a4444), ('d', 0x111111)]);
     }
 
     pub fn generate() -> Atlas {

@@ -36,6 +36,8 @@ fn window_conf() -> Conf {
         window_width: 1280,
         window_height: 720,
         sample_count: if cfg!(target_arch = "wasm32") { 1 } else { 4 },
+        // render at the screen's full resolution (on the web the page caps it by the quality setting)
+        high_dpi: cfg!(target_arch = "wasm32") || storage::quality() > 0,
         ..Default::default()
     }
 }
@@ -65,6 +67,7 @@ enum SlotRef {
     FurnFuel,
     FurnOut,
     Palette(Item),
+    Armor(usize),
 }
 
 struct Mining {
@@ -109,6 +112,12 @@ struct Game {
     one_mode: bool,
     last_space: f64,
     help_timer: f32,
+    lava_timer: f32,
+    fps_low_timer: f32,
+    /// 0 = overworld, 1 = underworld
+    dim: u8,
+    /// the dimension the player is not in (chunks unloaded, edits kept)
+    other_world: Option<World>,
 }
 
 fn find_spawn(world: &World) -> Vec3 {
@@ -158,7 +167,7 @@ impl Game {
 
         let loaded = storage::load().and_then(|d| save::load(&d).ok());
         let has_save = loaded.is_some();
-        let (world, ps) = match loaded {
+        let (world, mut ps) = match loaded {
             Some(x) => x,
             None => {
                 let w = World::new(new_seed());
@@ -175,10 +184,13 @@ impl Game {
                     selected: 0,
                     inventory: Inventory::new(),
                     time: 0.1,
+                    dim: 0,
+                    other: None,
                 };
                 (w, ps)
             }
         };
+        let other = ps.other.take();
         let mut player = Player::new(ps.pos);
         player.yaw = ps.yaw;
         player.pitch = ps.pitch;
@@ -202,7 +214,7 @@ impl Game {
             new_mode: GameMode::Survival,
             new_difficulty: Difficulty::Normal,
             time_of_day: ps.time,
-            render_dist: if cfg!(target_arch = "wasm32") { 6 } else { 8 },
+            render_dist: if cfg!(target_arch = "wasm32") { 8 } else { 12 },
             show_debug: false,
             mining: None,
             place_cooldown: 0.0,
@@ -210,7 +222,7 @@ impl Game {
             eat_cooldown: 0.0,
             regen_timer: 0.0,
             drown_timer: 0.0,
-            last_mouse: Vec2::from(mouse_position()),
+            last_mouse: Vec2::from(ui::mouse()),
             message: None,
             draw_calls: 0,
             touch: TouchControls::default(),
@@ -221,6 +233,10 @@ impl Game {
             one_mode: false,
             last_space: 0.0,
             help_timer: 0.0,
+            lava_timer: 0.0,
+            fps_low_timer: 0.0,
+            dim: ps.dim,
+            other_world: other,
         };
         g.preload();
         g
@@ -251,6 +267,8 @@ impl Game {
             selected: self.selected as u8,
             inventory: self.inv.clone(),
             time: self.time_of_day,
+            dim: self.dim,
+            other: None,
         }
     }
 
@@ -258,7 +276,7 @@ impl Game {
         if !self.has_save {
             return;
         }
-        let data = save::save(&self.world, &self.player_save());
+        let data = save::save(&self.world, &self.player_save(), self.other_world.as_ref());
         self.autosave_timer = 0.0;
         let r = storage::save(&data);
         if show {
@@ -277,7 +295,7 @@ impl Game {
         let grab = grab && !self.touch.active;
         set_cursor_grab(grab);
         show_mouse(!grab);
-        self.last_mouse = Vec2::from(mouse_position());
+        self.last_mouse = Vec2::from(ui::mouse());
     }
 
     fn msg(&mut self, s: impl Into<String>) {
@@ -291,6 +309,8 @@ impl Game {
         }
         let seed = new_seed();
         self.world = World::new(seed);
+        self.other_world = None;
+        self.dim = 0;
         self.entities = Entities::new(seed);
         self.spawn = find_spawn(&self.world);
         self.player = Player::new(self.spawn);
@@ -410,7 +430,7 @@ impl Game {
 
     fn screen_ray(&self, p: Vec2) -> Vec3 {
         let inv = self.view_proj.inverse();
-        let ndc = vec2(p.x / screen_width() * 2.0 - 1.0, 1.0 - p.y / screen_height() * 2.0);
+        let ndc = vec2(p.x / ui::sw() * 2.0 - 1.0, 1.0 - p.y / ui::sh() * 2.0);
         let a = inv * vec4(ndc.x, ndc.y, -1.0, 1.0);
         let b = inv * vec4(ndc.x, ndc.y, 1.0, 1.0);
         let a = a.truncate() / a.w;
@@ -498,7 +518,7 @@ impl Game {
             self.selected = (self.selected + d) % 9;
         }
 
-        let mouse = Vec2::from(mouse_position());
+        let mouse = Vec2::from(ui::mouse());
         let md = mouse - self.last_mouse;
         self.last_mouse = mouse;
 
@@ -681,6 +701,20 @@ impl Game {
                         self.world.block_entities.entry(h.block).or_insert_with(|| BlockEntity::Chest(vec![None; 27]));
                         return self.open_screen(Screen::Chest(h.block));
                     }
+                    Block::Gate => return self.travel(),
+                    Block::Bed => {
+                        let (x, y, z) = h.block;
+                        self.spawn = vec3(x as f32 + 0.5, y as f32 + 1.0, z as f32 + 0.5);
+                        if self.dim == 1 {
+                            self.msg("Здесь не уснуть");
+                        } else if self.sky().1 < 0.4 {
+                            self.time_of_day = 0.0;
+                            self.msg("Доброе утро! Точка возрождения сохранена");
+                        } else {
+                            self.msg("Спать можно только ночью. Точка возрождения сохранена");
+                        }
+                        return;
+                    }
                     Block::Altar => {
                         if self.entities.boss().is_some() {
                             self.msg("Страж уже пробудился!");
@@ -708,6 +742,15 @@ impl Game {
             }
             return;
         }
+        // putting on armor
+        if let Some((piece, _)) = held.and_then(|s| s.item.as_armor()) {
+            let slot = &mut self.inv.armor[piece as usize];
+            let old = *slot;
+            *slot = held;
+            self.inv.slots[self.selected] = old;
+            self.place_cooldown = 0.4;
+            return;
+        }
         // placing
         let Some(h) = hit else { return };
         let Some(st) = held else { return };
@@ -730,7 +773,20 @@ impl Game {
                     && z as f32 + 1.0 > m.pos.z - hw
             });
         let below = self.world.get(x, y - 1, z);
-        let plant_ok = b.shape() != Shape::Cross || matches!(below, Block::Grass | Block::Dirt | Block::SnowGrass);
+        let plant_ok = match b {
+            Block::Torch => below.is_solid(),
+            _ => b.shape() != Shape::Cross || matches!(below, Block::Grass | Block::Dirt | Block::SnowGrass),
+        };
+        if b == Block::Water && self.dim == 1 {
+            let c = vec3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+            self.entities.burst(c, Color::new(0.9, 0.9, 0.95, 0.8), 14, 3.0);
+            self.msg("Вода испарилась");
+            if !self.mode.creative() {
+                self.inv.take_one(self.selected);
+            }
+            self.place_cooldown = 0.3;
+            return;
+        }
         if replaceable && !blocked && !mob_blocked && plant_ok && (0..CH).contains(&y) {
             self.world.set(x, y, z, b);
             match b {
@@ -825,11 +881,97 @@ impl Game {
         }
     }
 
+    // ------------------------------------------------------------ dimensions
+
+    /// Goes through the gate to the other dimension.
+    fn travel(&mut self) {
+        let target = 1 - self.dim;
+        self.renderer.clear(ctx());
+        let mut next = self.other_world.take().unwrap_or_else(|| World::new_dim(self.world.seed, target));
+        next.chunks.clear();
+        self.world.chunks.clear();
+        let prev = std::mem::replace(&mut self.world, next);
+        self.other_world = Some(prev);
+        self.dim = target;
+        self.entities = Entities::new(self.world.seed ^ (target as u64 * 7919 + 1));
+        self.mining = None;
+        self.player.vel = Vec3::ZERO;
+        self.preload();
+        let (x0, z0) = (self.player.pos.x.floor() as i32, self.player.pos.z.floor() as i32);
+        let spot = if target == 1 { self.underworld_spot(x0, z0) } else { self.surface_spot(x0, z0) };
+        self.player.pos = vec3(spot.0 as f32 + 0.5, spot.1 as f32, spot.2 as f32 + 0.5);
+        self.preload();
+        // a gate next to the arrival point leads back
+        let (gx, gy, gz) = (spot.0 + 2, spot.1, spot.2);
+        if !self.world.get(gx, gy - 1, gz).is_solid() {
+            self.world.set(gx, gy - 1, gz, if target == 1 { Block::Hellstone } else { Block::Cobble });
+        }
+        self.world.set(gx, gy, gz, Block::Gate);
+        self.world.set(gx, gy + 1, gz, Block::Air);
+        self.msg(if target == 1 { "Пекло" } else { "Верхний мир" });
+        self.save(false);
+    }
+
+    fn underworld_spot(&mut self, x0: i32, z0: i32) -> Pos {
+        for r in 0..24 {
+            for (dx, dz) in [(r, 0), (-r, 0), (0, r), (0, -r), (r, r), (-r, -r), (r, -r), (-r, r)] {
+                let (x, z) = (x0 + dx, z0 + dz);
+                for y in world::UW_LAVA + 2..world::UW_TOP - 4 {
+                    let below = self.world.get(x, y - 1, z);
+                    if below.is_solid()
+                        && self.world.get(x, y, z) == Block::Air
+                        && self.world.get(x, y + 1, z) == Block::Air
+                        && self.world.get(x + 2, y, z) == Block::Air
+                    {
+                        return (x, y, z);
+                    }
+                }
+            }
+        }
+        // nothing found: carve a small room
+        let y = 45;
+        for dx in -2..=3 {
+            for dz in -2..=2 {
+                self.world.set(x0 + dx, y - 1, z0 + dz, Block::Hellstone);
+                for dy in 0..3 {
+                    self.world.set(x0 + dx, y + dy, z0 + dz, Block::Air);
+                }
+            }
+        }
+        (x0, y, z0)
+    }
+
+    fn surface_spot(&mut self, x0: i32, z0: i32) -> Pos {
+        let h = self.world.column_height(x0, z0);
+        let h = if h < 0 || h >= CH - 3 { self.world.generator.height(x0, z0) } else { h };
+        // standing in the sea is no fun: build a stepping stone on the surface
+        let mut y = h;
+        while self.world.get(x0, y + 1, z0) == Block::Water {
+            y += 1;
+        }
+        if y > h {
+            self.world.set(x0, y, z0, Block::Cobble);
+        }
+        (x0, y + 1, z0)
+    }
+
     // ------------------------------------------------------------ survival
 
     fn hurt(&mut self, amount: f32, from: Option<Vec3>) {
+        self.hurt_by(amount, from, false);
+    }
+
+    /// Damages the player. Armor softens hits from monsters (4% per armor point).
+    fn hurt_by(&mut self, mut amount: f32, from: Option<Vec3>, armor: bool) {
         if self.mode.creative() || self.screen == Screen::Dead || self.player.hurt_timer > 0.0 || amount <= 0.0 {
             return;
+        }
+        if armor {
+            let pts = self.inv.armor_points().min(20) as f32;
+            amount = (amount * (1.0 - pts * 0.04)).max(0.5);
+            if self.inv.wear_armor() {
+                self.msg("Броня сломалась");
+            }
         }
         self.player.health -= amount;
         self.player.hurt_timer = 0.5;
@@ -851,7 +993,7 @@ impl Game {
         }
         if self.mode != GameMode::Hardcore {
             let p = self.player.pos + vec3(0.0, 1.0, 0.0);
-            for s in self.inv.slots.iter_mut() {
+            for s in self.inv.slots.iter_mut().chain(self.inv.armor.iter_mut()) {
                 if let Some(st) = s.take() {
                     self.entities.spawn_drop(p, st);
                 }
@@ -916,6 +1058,17 @@ impl Game {
             self.player.hurt_timer = 0.0;
             self.hurt((fall - 3.0).floor(), None);
         }
+        // lava burns
+        if self.player.in_lava || self.player.head_in_lava {
+            self.lava_timer += dt;
+            if self.lava_timer >= 0.5 {
+                self.lava_timer = 0.0;
+                self.player.hurt_timer = 0.0;
+                self.hurt(4.0, None);
+            }
+        } else {
+            self.lava_timer = 0.4;
+        }
         // breath
         if self.player.head_in_water {
             self.player.air -= dt;
@@ -941,12 +1094,13 @@ impl Game {
             player_pos: self.player.pos,
             player_targetable: !self.mode.creative() && self.screen != Screen::Dead,
             hostile_spawning: self.difficulty != Difficulty::Peaceful,
+            dim: self.dim,
         };
         let events = self.entities.update(&self.world, &ctxu);
         let scale = self.difficulty.damage_scale();
         for e in events {
             match e {
-                Event::PlayerHit { damage, from } => self.hurt((damage * scale).max(0.5).round(), Some(from)),
+                Event::PlayerHit { damage, from } => self.hurt_by((damage * scale).max(0.5).round(), Some(from), true),
             }
         }
         // pick up items
@@ -964,18 +1118,23 @@ impl Game {
 
     // ------------------------------------------------------------ rendering
 
-    fn sky(&self) -> (Vec3, f32, [f32; 3]) {
+    /// (sun direction, daylight, horizon color, zenith color)
+    fn sky(&self) -> (Vec3, f32, [f32; 3], [f32; 3]) {
         let a = self.time_of_day * std::f32::consts::TAU;
         let sun_dir = vec3(a.cos(), a.sin(), 0.25).normalize();
+        if self.dim == 1 {
+            return (sun_dir, 0.0, [0.30, 0.08, 0.04], [0.10, 0.02, 0.02]);
+        }
         let e = sun_dir.y;
         let t = ((e + 0.15) / 0.4).clamp(0.0, 1.0);
         let daylight = 0.18 + 0.82 * t * t * (3.0 - 2.0 * t);
-        let day = vec3(0.50, 0.72, 0.98);
-        let night = vec3(0.015, 0.02, 0.06);
-        let mut sky = night.lerp(day, (daylight - 0.18) / 0.82);
+        let k = (daylight - 0.18) / 0.82;
+        let horizon = vec3(0.03, 0.04, 0.09).lerp(vec3(0.70, 0.82, 0.98), k);
+        let top = vec3(0.005, 0.01, 0.035).lerp(vec3(0.28, 0.5, 0.92), k);
+        // warm horizon at sunrise and sunset, brightest on the sun's side
         let dusk = (1.0 - (e.abs() / 0.25)).clamp(0.0, 1.0);
-        sky = sky.lerp(vec3(0.95, 0.5, 0.3), dusk * 0.45);
-        (sun_dir, daylight, [sky.x, sky.y, sky.z])
+        let horizon = horizon.lerp(vec3(0.98, 0.52, 0.28), dusk * 0.55);
+        (sun_dir, daylight, [horizon.x, horizon.y, horizon.z], [top.x, top.y, top.z])
     }
 
     /// Direction the player is aiming with, if any.
@@ -991,7 +1150,7 @@ impl Game {
     }
 
     fn draw_world(&mut self) {
-        let (sun_dir, daylight, mut sky) = self.sky();
+        let (sun_dir, daylight, mut sky, mut sky_top) = self.sky();
         let eye = self.player.eye();
         let dir = self.player.look_dir();
         let underwater = self.player.head_in_water;
@@ -999,15 +1158,25 @@ impl Game {
             (self.render_dist - 2) as f32 * CS as f32 * 0.7,
             (self.render_dist - 1) as f32 * CS as f32,
         );
-        if underwater {
-            sky = [0.06 * daylight, 0.18 * daylight, 0.45 * daylight];
-            fog_start = 2.0;
-            fog_end = 24.0;
+        fog_start = fog_start.max(fog_end * 0.55);
+        if self.dim == 1 {
+            fog_end = fog_end.min(96.0);
+            fog_start = fog_end * 0.3;
+        }
+        if underwater || self.player.head_in_lava {
+            sky = if self.player.head_in_lava {
+                [0.9, 0.3, 0.05]
+            } else {
+                [0.06 * daylight, 0.18 * daylight, 0.45 * daylight]
+            };
+            sky_top = sky;
+            fog_start = 1.0;
+            fog_end = if self.player.head_in_lava { 3.0 } else { 24.0 };
         }
         // Vertical field of view, but never wider than ~100 degrees horizontally:
         // on very wide screens (phones in landscape) a fixed vertical FOV stretches the edges.
         let base_fov: f32 = if self.player.sprinting { 78.0 } else { 70.0 };
-        let aspect = screen_width() / screen_height().max(1.0);
+        let aspect = ui::sw() / ui::sh().max(1.0);
         let max_hfov: f32 = if self.player.sprinting { 108.0 } else { 100.0 };
         let fov_cap = 2.0 * ((max_hfov.to_radians() / 2.0).tan() / aspect).atan();
         let fov = base_fov.to_radians().min(fov_cap);
@@ -1018,7 +1187,7 @@ impl Game {
             fovy: fov,
             // a tight near/far range keeps depth precise on phones with 16-bit depth buffers
             z_near: 0.1,
-            z_far: 400.0,
+            z_far: (fog_end + 120.0).max(300.0),
             ..Default::default()
         };
         let view_proj = cam.matrix();
@@ -1027,17 +1196,24 @@ impl Game {
         {
             let mut gl = unsafe { get_internal_gl() };
             gl.flush();
-            let fp = FrameParams { view_proj, cam: eye, fog_color: sky, daylight, fog_start, fog_end };
-            self.draw_calls = self.renderer.draw(gl.quad_context, &fp, sky);
+            let ambient = if self.dim == 1 { [0.30, 0.16, 0.11] } else { [0.045, 0.045, 0.06] };
+            let fp = FrameParams {
+                view_proj,
+                cam: eye,
+                time: get_time() as f32,
+                fog_color: sky,
+                sky_top,
+                ambient,
+                sun_dir,
+                daylight,
+                fog_start,
+                fog_end,
+                underworld: self.dim == 1,
+            };
+            self.draw_calls = self.renderer.draw(gl.quad_context, &fp);
         }
 
         set_camera(&cam);
-        if !underwater {
-            let sun = eye + sun_dir * 300.0;
-            draw_cube(sun, vec3(30.0, 30.0, 30.0), None, Color::new(1.0, 0.95, 0.7, 1.0));
-            let moon = eye - sun_dir * 300.0;
-            draw_cube(moon, vec3(17.0, 17.0, 17.0), None, Color::new(0.78, 0.82, 0.92, 1.0));
-        }
         // clouds
         let cloud_y = 112.0;
         let drift = get_time() as f32 * 1.5;
@@ -1045,10 +1221,11 @@ impl Game {
         let ccx = ((eye.x - drift) / cell).floor() as i32;
         let ccz = (eye.z / cell).floor() as i32;
         let cseed = self.world.seed ^ 0xC10D;
-        let cl = 0.12 + 0.88 * (daylight - 0.18) / 0.82;
+        let cl = 0.05 + 0.95 * (daylight - 0.18) / 0.82;
         let cloud_col = Color::new(cl, cl, cl * 1.02 + 0.03, 0.8);
-        for dz in -14..=14 {
-            for dx in -14..=14 {
+        let cloud_r = if self.dim == 1 { -1 } else { 16 };
+        for dz in -cloud_r..=cloud_r {
+            for dx in -cloud_r..=cloud_r {
                 let (gx, gz) = (ccx + dx, ccz + dz);
                 if noise::hash3(cseed, gx / 3, 0, gz / 3) > 0.55 && noise::hash3(cseed, gx, 1, gz) > 0.25 {
                     let c = vec3(gx as f32 * cell + cell / 2.0 + drift, cloud_y, gz as f32 * cell + cell / 2.0);
@@ -1071,20 +1248,20 @@ impl Game {
             let stage = ((m.progress / m.total) * 8.0).clamp(0.0, 7.0) as u16;
             draw_crack(&self.atlas_tex, m.pos, tile::CRACK0 + stage);
         }
-        set_default_camera();
+        ui::begin_ui();
 
         if underwater {
-            draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.1, 0.25, 0.7, 0.25));
+            draw_rectangle(0.0, 0.0, ui::sw(), ui::sh(), Color::new(0.1, 0.25, 0.7, 0.25));
         }
         if self.player.hurt_timer > 0.3 && !self.mode.creative() {
-            draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.8, 0.0, 0.0, 0.25));
+            draw_rectangle(0.0, 0.0, ui::sw(), ui::sh(), Color::new(0.8, 0.0, 0.0, 0.25));
         }
     }
 
     // ------------------------------------------------------------ HUD
 
     fn draw_hud(&mut self, dt: f32) {
-        let (w, h) = (screen_width(), screen_height());
+        let (w, h) = (ui::sw(), ui::sh());
         let (x0, y0, slot) = touch::hotbar_layout();
         let playing = self.screen == Screen::Playing;
 
@@ -1158,6 +1335,13 @@ impl Game {
                     tile::HEART_EMPTY
                 };
                 draw_icon(t, x0 + i as f32 * (icon - 1.0), yy + if i % 2 == 0 { shake } else { -shake });
+            }
+            let pts = self.inv.armor_points() as i32;
+            if pts > 0 {
+                for i in 0..10 {
+                    let t = if pts > i * 2 { tile::ARMOR_ICON } else { tile::ARMOR_EMPTY };
+                    draw_icon(t, x0 + i as f32 * (icon - 1.0), yy - icon - 2.0);
+                }
             }
             let food = self.player.hunger.max(0.0).ceil() as i32;
             for i in 0..10 {
@@ -1241,7 +1425,7 @@ impl Game {
     // ------------------------------------------------------------ menus
 
     fn menu_button_layout(&self, n: usize) -> (f32, f32, f32, f32) {
-        let (w, h) = (screen_width(), screen_height());
+        let (w, h) = (ui::sw(), ui::sh());
         let bh = (h * 0.1).clamp(28.0, 44.0);
         let gap = bh * 1.22;
         let bw = (w * 0.6).min(360.0);
@@ -1251,7 +1435,7 @@ impl Game {
 
     /// Returns true if the game should quit.
     fn draw_menus(&mut self) -> bool {
-        let (w, h) = (screen_width(), screen_height());
+        let (w, h) = (ui::sw(), ui::sh());
         match self.screen {
             Screen::Title => {
                 draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.35));
@@ -1330,9 +1514,16 @@ impl Game {
                 if ui::button(Rect::new(bx, top + gap, bw, bh), &format!("Сложность: {}", self.difficulty.name()), !hc) {
                     self.difficulty = self.difficulty.next();
                 }
-                let max_rd = if cfg!(target_arch = "wasm32") { 10 } else { 16 };
-                if ui::button(Rect::new(bx, top + gap * 2.0, bw, bh), &format!("Дальность прорисовки: {}", self.render_dist), true) {
-                    self.render_dist = if self.render_dist >= max_rd { 3 } else { self.render_dist + 1 };
+                let max_rd = if cfg!(target_arch = "wasm32") { 16 } else { 24 };
+                let half = (bw - 8.0) / 2.0;
+                if ui::button(Rect::new(bx, top + gap * 2.0, half, bh), &format!("Дальность: {}", self.render_dist), true) {
+                    self.render_dist = if self.render_dist >= max_rd { 4 } else { self.render_dist + 2 };
+                }
+                let q = storage::quality();
+                let qn = ["Обычная", "Высокая", "Ультра"][q as usize];
+                if ui::button(Rect::new(bx + half + 8.0, top + gap * 2.0, half, bh), &format!("Графика: {}", qn), true) {
+                    storage::set_quality((q + 1) % 3);
+                    self.msg("Графика сменится после перезапуска игры");
                 }
                 if ui::button(Rect::new(bx, top + gap * 3.0, bw, bh), "Сохранить", true) {
                     self.save(true);
@@ -1380,6 +1571,7 @@ impl Game {
     fn get_slot(&self, r: SlotRef) -> Slot {
         match r {
             SlotRef::Inv(i) => self.inv.slots[i],
+            SlotRef::Armor(i) => self.inv.armor[i],
             SlotRef::Craft(i) => self.craft_grid[i],
             SlotRef::Chest(i) => match self.screen {
                 Screen::Chest(p) => match self.world.block_entities.get(&p) {
@@ -1407,6 +1599,7 @@ impl Game {
     fn set_slot(&mut self, r: SlotRef, v: Slot) {
         match r {
             SlotRef::Inv(i) => self.inv.slots[i] = v,
+            SlotRef::Armor(i) => self.inv.armor[i] = v,
             SlotRef::Craft(i) => self.craft_grid[i] = v,
             SlotRef::Chest(i) => {
                 if let Screen::Chest(p) = self.screen {
@@ -1487,6 +1680,12 @@ impl Game {
                 }
             }
             _ => {
+                // armor slots only take the matching piece
+                if let (SlotRef::Armor(i), Some(c)) = (r, self.cursor) {
+                    if c.item.as_armor().map(|a| a.0 as usize) != Some(i) {
+                        return;
+                    }
+                }
                 let s = self.get_slot(r);
                 match (self.cursor, s) {
                     (None, None) => {}
@@ -1527,14 +1726,14 @@ impl Game {
     }
 
     fn container_screen(&mut self) {
-        let (w, h) = (screen_width(), screen_height());
+        let (w, h) = (ui::sw(), ui::sh());
         draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.45));
         let creative_inv = self.mode.creative() && self.screen == Screen::Inventory;
         let palette = if creative_inv { Item::creative_list() } else { Vec::new() };
         let cols = if creative_inv { 12 } else { 9 };
         let top_rows: f32 = match self.screen {
             Screen::Inventory if creative_inv => ((palette.len() + cols - 1) / cols) as f32,
-            Screen::Inventory => 2.0,
+            Screen::Inventory => 4.0,
             _ => 3.0,
         };
         let bottom_rows = if creative_inv { 1.0 } else { 4.3 };
@@ -1580,8 +1779,16 @@ impl Game {
                     Screen::Table(_) => 3,
                     _ => 0,
                 };
+                if self.screen == Screen::Inventory {
+                    for i in 0..4 {
+                        slots.push((Rect::new(gx, top_y + i as f32 * cell, cell, cell), SlotRef::Armor(i)));
+                    }
+                    let pts = self.inv.armor_points();
+                    let ts2 = (cell * 0.36).min(16.0);
+                    text::draw(&format!("Броня: {}", pts), gx + cell * 1.25, top_y + cell * 3.6, ts2, ui::PANEL_TEXT);
+                }
                 if n > 0 {
-                    let cx = px + pw / 2.0 - (n as f32 + 2.5) * cell / 2.0;
+                    let cx = px + pw / 2.0 - (n as f32 + 2.5) * cell / 2.0 + if n == 2 { cell } else { 0.0 };
                     for i in 0..n * n {
                         let r = Rect::new(cx + (i % n) as f32 * cell, top_y + (i / n) as f32 * cell, cell, cell);
                         slots.push((r, SlotRef::Craft(i)));
@@ -1640,6 +1847,14 @@ impl Game {
             }
             if let Some(st) = self.get_slot(*sr) {
                 ui::draw_stack(&self.atlas_tex, &st, inner);
+            } else if let SlotRef::Armor(i) = sr {
+                let pad = inner.w * 0.15;
+                ui::draw_icon_tinted(
+                    &self.atlas_tex,
+                    tile::ARMOR + *i as u16 * 4 + 1,
+                    Rect::new(inner.x + pad, inner.y + pad, inner.w - pad * 2.0, inner.h - pad * 2.0),
+                    Color::new(0.2, 0.2, 0.2, 0.35),
+                );
             }
         }
 
@@ -1672,7 +1887,7 @@ impl Game {
         }
 
         // held stack follows the pointer
-        let (mx, my) = mouse_position();
+        let (mx, my) = ui::mouse();
         if let Some(c) = &self.cursor {
             let r = Rect::new(mx - cell * 0.5, my - cell * 0.5, cell, cell);
             ui::draw_stack(&self.atlas_tex, c, r);
@@ -1755,6 +1970,40 @@ async fn main() {
                 }
             }
         }
+        Ok("back") => {
+            game.travel();
+            game.travel();
+            game.help_timer = 0.0;
+        }
+        Ok("under") => {
+            game.travel();
+            game.help_timer = 0.0;
+            game.player.pitch = -0.2;
+        }
+        Ok("torch") => {
+            // a closed stone room lit only by a torch, lava and glowstone
+            let p = game.player.pos;
+            game.player.yaw = 0.0;
+            game.player.pitch = -0.25;
+            game.help_timer = 0.0;
+            let (px, py, pz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+            for x in px - 3..=px + 10 {
+                for z in pz - 6..=pz + 6 {
+                    for y in py - 1..=py + 5 {
+                        let wall = x == px - 3 || x == px + 10 || z == pz - 6 || z == pz + 6 || y == py - 1 || y == py + 5;
+                        game.world.set(x, y, z, if wall { Block::Stone } else { Block::Air });
+                    }
+                }
+            }
+            game.world.set(px + 4, py, pz - 3, Block::Torch);
+            for x in px + 6..=px + 8 {
+                for z in pz + 1..=pz + 3 {
+                    game.world.set(x, py - 1, z, Block::Lava);
+                }
+            }
+            game.world.set(px + 9, py + 4, pz, Block::Glowstone);
+            game.time_of_day = 0.6;
+        }
         Ok("water") => {
             // a wall of leaves and glass close to the player with a pond behind it
             let p = game.player.pos;
@@ -1795,6 +2044,14 @@ async fn main() {
                 game.inv.slots[18 + i] = Some(*st);
             }
             game.player.health = 13.0;
+            game.inv.armor = [
+                Some(Stack::one(Item::armor(0, 1))),
+                Some(Stack::one(Item::armor(1, 3))),
+                None,
+                Some(Stack::one(Item::armor(3, 0))),
+            ];
+            game.inv.slots[20] = Some(Stack::one(Item::armor(2, 2)));
+            game.inv.slots[21] = Some(Stack::new(Item::block(Block::Torch), 16));
             game.player.hunger = 15.0;
             let planks = Some(Stack::new(Item::block(Block::Planks), 3));
             let stick = Some(Stack::new(Item::STICK, 2));
@@ -1842,7 +2099,7 @@ async fn main() {
     loop {
         frame += 1;
         let dt = get_frame_time().min(0.05);
-        let (_, daylight, _) = game.sky();
+        let (_, daylight, _, _) = game.sky();
         let in_menu = matches!(game.screen, Screen::Title | Screen::NewWorld);
         let frozen = in_menu || game.screen == Screen::Paused;
         if !frozen || game.screen == Screen::Title {
@@ -1858,6 +2115,17 @@ async fn main() {
                 game.survival_tick(dt);
                 game.world_tick(dt, daylight);
             }
+        }
+        // keep the game smooth: shrink the view distance if frames drop for a while
+        if !in_menu && get_time() > 20.0 && get_fps() < 24 {
+            game.fps_low_timer += dt;
+            if game.fps_low_timer > 5.0 && game.render_dist > 4 {
+                game.render_dist -= 1;
+                game.fps_low_timer = 0.0;
+                game.msg(format!("Дальность уменьшена до {} для плавности", game.render_dist));
+            }
+        } else {
+            game.fps_low_timer = (game.fps_low_timer - dt).max(0.0);
         }
         game.autosave_timer += dt;
         if game.autosave_timer > 60.0 && !in_menu && game.screen != Screen::Dead {

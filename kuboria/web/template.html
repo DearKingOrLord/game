@@ -56,7 +56,7 @@ h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(2.4rem
 <div id="start">
   <div class="card">
     <h1>Kuboria</h1>
-    <p class="sub">Выживание, творчество, мобы и босс. Мир сохраняется в этом браузере.</p>
+    <p class="sub">Выживание, творчество, мобы, босс и Пекло. Мир сохраняется в этом браузере.</p>
     <button id="play" type="button">Играть</button>
     <p class="rotate">Поверни телефон горизонтально — так удобнее играть.</p>
     <p class="keys">Телефон: стрелки — ходьба, палец по экрану — обзор, нажатие — ударить или поставить, удержание — сломать, «•••» — инвентарь.<br>Компьютер: WASD, мышь, ЛКМ — ломать, ПКМ — ставить, E — инвентарь.</p>
@@ -70,6 +70,20 @@ h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(2.4rem
 <script>
 // Save games in localStorage (called from Rust, see src/storage.rs)
 var KUBORIA_KEY = "kuboria_world_v1";
+// graphics quality: 0 normal (CSS pixels), 1 high (up to 2x), 2 ultra (full device resolution)
+var KUBORIA_QUALITY = (function () {
+  try {
+    var q = localStorage.getItem("kuboria_quality");
+    return q === null ? -1 : parseInt(q, 10);
+  } catch (e) { return -1; }
+})();
+dpi_scale = function () {
+  if (!high_dpi) return 1.0;
+  var d = window.devicePixelRatio || 1.0;
+  var q = KUBORIA_QUALITY < 0 ? 1 : KUBORIA_QUALITY;
+  return q === 0 ? 1.0 : (q === 1 ? Math.min(d, 2.0) : d);
+};
+importObject.env.dpi_scale = dpi_scale;
 var kuboriaPending = null;
 miniquad_add_plugin({
   register_plugin: function (importObject) {
@@ -93,6 +107,12 @@ miniquad_add_plugin({
         for (var i = 0; i < bin.length; i++) kuboriaPending[i] = bin.charCodeAt(i);
         return kuboriaPending.length;
       } catch (e) { return 0; }
+    };
+    importObject.env.kuboria_quality_get = function () {
+      return KUBORIA_QUALITY;
+    };
+    importObject.env.kuboria_quality_set = function (q) {
+      try { localStorage.setItem("kuboria_quality", String(q)); } catch (e) {}
     };
     importObject.env.kuboria_storage_read = function (ptr, len) {
       if (!kuboriaPending) return;

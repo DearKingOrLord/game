@@ -2,16 +2,17 @@
 //! drag to look, tap to use/attack, hold to break.
 
 use crate::text;
+use crate::ui;
 use macroquad::prelude::*;
 
 /// UI scale factor based on the screen height.
 pub fn ui_scale() -> f32 {
-    (screen_height() / 400.0).clamp(0.75, 2.0)
+    (ui::sh() / 400.0).clamp(0.75, 2.0)
 }
 
 /// Hotbar geometry shared by drawing and hit-testing: (x0, y0, slot size)
 pub fn hotbar_layout() -> (f32, f32, f32) {
-    let (w, h) = (screen_width(), screen_height());
+    let (w, h) = (ui::sw(), ui::sh());
     let slot = (w * 0.05).clamp(30.0, 46.0);
     (w / 2.0 - slot * 4.5, h - slot - 4.0, slot)
 }
@@ -37,7 +38,7 @@ fn pad_size() -> f32 {
 
 fn pad_origin() -> Vec2 {
     let s = pad_size();
-    vec2(12.0 * ui_scale(), screen_height() - s * 3.0 - 10.0 * ui_scale())
+    vec2(12.0 * ui_scale(), ui::sh() - s * 3.0 - 10.0 * ui_scale())
 }
 
 fn pad_rect(p: Pad) -> Rect {
@@ -65,12 +66,12 @@ fn in_pad_area(p: Vec2) -> bool {
 
 pub fn jump_rect() -> Rect {
     let s = pad_size() * 1.25;
-    Rect::new(screen_width() - s - 18.0 * ui_scale(), screen_height() - s - 30.0 * ui_scale(), s, s)
+    Rect::new(ui::sw() - s - 18.0 * ui_scale(), ui::sh() - s - 30.0 * ui_scale(), s, s)
 }
 
 pub fn pause_rect() -> Rect {
     let s = 34.0 * ui_scale();
-    Rect::new(screen_width() - s - 8.0, 8.0, s, s)
+    Rect::new(ui::sw() - s - 8.0, 8.0, s, s)
 }
 
 #[derive(Clone, Copy)]
@@ -126,7 +127,7 @@ impl TouchControls {
         let now = get_time();
         let (hx, hy, slot) = hotbar_layout();
         for t in &list {
-            let p = t.position;
+            let p = t.position / ui::dpi();
             match t.phase {
                 TouchPhase::Started => {
                     let role = if p.y >= hy && p.y <= hy + slot && p.x >= hx && p.x < hx + slot * 9.0 {
@@ -189,7 +190,7 @@ impl TouchControls {
         for t in &list {
             let Some((_, role)) = self.roles.iter().find(|(id, _)| *id == t.id) else { continue };
             match role {
-                Role::Pad => match pad_at(t.position) {
+                Role::Pad => match pad_at(t.position / ui::dpi()) {
                     Some(Pad::Up) => self.forward = 1.0,
                     Some(Pad::Down) => self.forward = -1.0,
                     Some(Pad::Left) => self.strafe = -1.0,
@@ -206,7 +207,7 @@ impl TouchControls {
 
     pub fn draw(&self, flying: bool, break_progress: Option<(Vec2, f32)>) {
         let u = ui_scale();
-        let held_pad: Vec<Pad> = touches().iter().filter_map(|t| pad_at(t.position)).collect();
+        let held_pad: Vec<Pad> = touches().iter().filter_map(|t| pad_at(t.position / ui::dpi())).collect();
         for p in [Pad::Up, Pad::Down, Pad::Left, Pad::Right, Pad::Center] {
             let r = pad_rect(p);
             let on = held_pad.contains(&p) || (p == Pad::Center && self.sneak_toggle && !flying);

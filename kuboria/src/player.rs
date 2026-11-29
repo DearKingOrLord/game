@@ -17,6 +17,8 @@ pub struct Player {
     pub flying: bool,
     pub in_water: bool,
     pub head_in_water: bool,
+    pub in_lava: bool,
+    pub head_in_lava: bool,
     pub sprinting: bool,
     bob: f32,
     // survival
@@ -49,6 +51,8 @@ impl Player {
             flying: false,
             in_water: false,
             head_in_water: false,
+            in_lava: false,
+            head_in_lava: false,
             sprinting: false,
             bob: 0.0,
             health: 20.0,
@@ -103,8 +107,12 @@ impl Player {
     pub fn update(&mut self, world: &World, input: &Input, dt: f32) {
         let feet = world.get(self.pos.x.floor() as i32, (self.pos.y + 0.2).floor() as i32, self.pos.z.floor() as i32);
         let eye = self.eye();
-        self.in_water = feet == Block::Water;
-        self.head_in_water = world.get(eye.x.floor() as i32, eye.y.floor() as i32, eye.z.floor() as i32) == Block::Water;
+        let head = world.get(eye.x.floor() as i32, eye.y.floor() as i32, eye.z.floor() as i32);
+        self.in_lava = feet == Block::Lava;
+        self.head_in_lava = head == Block::Lava;
+        // lava behaves like a thick liquid for movement
+        self.in_water = feet == Block::Water || feet == Block::Lava;
+        self.head_in_water = head == Block::Water;
 
         let fwd = Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin());
         let right = Vec3::new(-self.yaw.sin(), 0.0, self.yaw.cos());

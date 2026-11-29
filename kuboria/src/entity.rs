@@ -13,6 +13,8 @@ pub enum MobKind {
     Spider,
     Slime,
     Guardian,
+    Imp,
+    MagmaSlime,
 }
 
 impl MobKind {
@@ -22,8 +24,9 @@ impl MobKind {
             MobKind::Boar => (0.45, 0.9),
             MobKind::Ghoul => (0.3, 1.9),
             MobKind::Spider => (0.65, 0.8),
-            MobKind::Slime => (0.45, 0.9),
+            MobKind::Slime | MobKind::MagmaSlime => (0.45, 0.9),
             MobKind::Guardian => (1.0, 3.0),
+            MobKind::Imp => (0.3, 1.6),
         }
     }
     pub fn max_health(self) -> f32 {
@@ -33,6 +36,8 @@ impl MobKind {
             MobKind::Spider => 16.0,
             MobKind::Slime => 12.0,
             MobKind::Guardian => 180.0,
+            MobKind::Imp => 14.0,
+            MobKind::MagmaSlime => 14.0,
         }
     }
     pub fn hostile(self) -> bool {
@@ -45,6 +50,8 @@ impl MobKind {
             MobKind::Spider => "Паук",
             MobKind::Slime => "Слизень",
             MobKind::Guardian => "Древний Страж",
+            MobKind::Imp => "Огненный бес",
+            MobKind::MagmaSlime => "Магмовый слизень",
         }
     }
     fn speed(self) -> f32 {
@@ -52,8 +59,9 @@ impl MobKind {
             MobKind::Boar => 1.6,
             MobKind::Ghoul => 2.6,
             MobKind::Spider => 3.6,
-            MobKind::Slime => 3.2,
+            MobKind::Slime | MobKind::MagmaSlime => 3.2,
             MobKind::Guardian => 2.4,
+            MobKind::Imp => 2.8,
         }
     }
     fn damage(self) -> f32 {
@@ -63,6 +71,8 @@ impl MobKind {
             MobKind::Spider => 2.0,
             MobKind::Slime => 2.0,
             MobKind::Guardian => 8.0,
+            MobKind::Imp => 3.0,
+            MobKind::MagmaSlime => 3.0,
         }
     }
 }
@@ -147,6 +157,8 @@ pub struct UpdateCtx {
     pub player_targetable: bool,
     /// false on peaceful difficulty
     pub hostile_spawning: bool,
+    /// 0 = overworld, 1 = underworld
+    pub dim: u8,
 }
 
 pub struct Entities {
@@ -335,7 +347,20 @@ impl Entities {
         let n = |a: u8, b: u8, r: f32| a + ((b - a + 1) as f32 * r) as u8;
         let mut drops = Vec::new();
         match m.kind {
-            MobKind::Boar => drops.push(Stack::new(Item::RAW_MEAT, n(1, 3, r))),
+            MobKind::Boar => {
+                drops.push(Stack::new(Item::RAW_MEAT, n(1, 3, r)));
+                let hide = n(0, 2, self.rand());
+                if hide > 0 {
+                    drops.push(Stack::new(Item::HIDE, hide));
+                }
+            }
+            MobKind::Imp => {
+                drops.push(Stack::new(Item::COAL, n(0, 2, r).max(1)));
+                if self.rand() < 0.15 {
+                    drops.push(Stack::one(Item::GOLD_INGOT));
+                }
+            }
+            MobKind::MagmaSlime => drops.push(Stack::new(Item::SLIMEBALL, n(1, 2, r))),
             MobKind::Ghoul => {
                 let c = n(0, 2, r);
                 if c > 0 {
@@ -371,6 +396,29 @@ impl Entities {
         let d = 22.0 + self.rand() * 22.0;
         let x = (ctx.player_pos.x + a.cos() * d).floor() as i32;
         let z = (ctx.player_pos.z + a.sin() * d).floor() as i32;
+        if ctx.dim == 1 {
+            // the underworld is always dark: monsters on any ledge
+            if !ctx.hostile_spawning || hostile >= 14 || !world.is_loaded(x.div_euclid(16), z.div_euclid(16)) {
+                return;
+            }
+            let start = crate::world::UW_LAVA + 1 + (self.rand() * 40.0) as i32;
+            for y in start..crate::world::UW_TOP - 2 {
+                if world.get(x, y, z) == Block::Air
+                    && world.get(x, y + 1, z) == Block::Air
+                    && world.get(x, y - 1, z).is_solid()
+                    && world.block_light_near(x, y, z) < 12
+                {
+                    let kind = if self.rand() < 0.6 { MobKind::Imp } else { MobKind::MagmaSlime };
+                    let p = vec3(x as f32 + 0.5, y as f32, z as f32 + 0.5);
+                    let (hw, hgt) = kind.size();
+                    if !collides(world, p, hw, hgt) {
+                        self.mobs.push(Mob::new(kind, p));
+                    }
+                    break;
+                }
+            }
+            return;
+        }
         let h = world.column_height(x, z);
         if h < 0 || h >= CH - 3 {
             return; // unloaded or invalid column
@@ -393,7 +441,7 @@ impl Entities {
         }
         // monsters: on the surface at night, or in dark caves at any time
         let mut spot = None;
-        if ctx.daylight < 0.35 && surface_ok && world.get(x, h, z) != Block::Water {
+        if ctx.daylight < 0.35 && surface_ok && world.get(x, h, z) != Block::Water && world.block_light_near(x, h + 1, z) < 8 {
             spot = Some(vec3(x as f32 + 0.5, h as f32 + 1.0, z as f32 + 0.5));
         } else {
             for _ in 0..6 {
@@ -402,6 +450,7 @@ impl Entities {
                     && world.get(x, y + 1, z) == Block::Air
                     && world.get(x, y - 1, z).is_solid()
                     && sky_light_at(world, vec3(x as f32, y as f32, z as f32)) < 0.3
+                    && world.block_light_near(x, y, z) < 8
                 {
                     spot = Some(vec3(x as f32 + 0.5, y as f32, z as f32 + 0.5));
                     break;
@@ -457,8 +506,8 @@ impl Entities {
 
             let to_player = target - m.pos;
             let dist = Vec2::new(to_player.x, to_player.z).length();
-            let in_water = world.get(m.pos.x.floor() as i32, (m.pos.y + 0.3).floor() as i32, m.pos.z.floor() as i32)
-                == Block::Water;
+            let feet = world.get(m.pos.x.floor() as i32, (m.pos.y + 0.3).floor() as i32, m.pos.z.floor() as i32);
+            let in_water = feet == Block::Water || feet == Block::Lava;
             let chasing = m.kind.hostile() && ctx.player_targetable && dist < 24.0;
 
             // choose a direction
@@ -485,8 +534,14 @@ impl Entities {
                 }
             }
 
+            if m.kind == MobKind::Imp && chasing && dist > 4.0 && dist < 18.0 && m.ability_t <= 0.0 {
+                m.ability_t = 3.0 + r2 * 1.5;
+                let from = m.pos + vec3(0.0, 1.4, 0.0);
+                let dir = (player_center - from).normalize_or_zero();
+                new_projectiles.push(Projectile { pos: from + dir * 0.6, vel: dir * 10.0, life: 5.0 });
+            }
             match m.kind {
-                MobKind::Slime => {
+                MobKind::Slime | MobKind::MagmaSlime => {
                     // slimes only move by hopping
                     if m.on_ground {
                         m.vel.x *= 0.5;
@@ -645,16 +700,19 @@ impl Entities {
     // ------------------------------------------------------------ drawing
 
     pub fn draw(&self, world: &World, atlas: &Texture2D, daylight: f32, cam_pos: Vec3) {
+        let light_at = |p: Vec3| {
+            let blk = world.block_light_near(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32) as f32 / 15.0;
+            let base = if world.generator.dim == 1 { 0.35 } else { 0.1 };
+            (base + (sky_light_at(world, p) * daylight).max(blk) * (1.0 - base)).min(1.0)
+        };
         for m in &self.mobs {
-            if m.pos.distance(cam_pos) > 90.0 {
+            if m.pos.distance(cam_pos) > 120.0 {
                 continue;
             }
-            let light = 0.12 + 0.88 * sky_light_at(world, m.center()) * daylight;
-            draw_mob(m, atlas, light);
+            draw_mob(m, atlas, light_at(m.center()));
         }
         for d in &self.drops {
-            let light = 0.15 + 0.85 * sky_light_at(world, d.pos) * daylight;
-            draw_drop(d, atlas, light, cam_pos);
+            draw_drop(d, atlas, light_at(d.pos), cam_pos);
         }
         for p in &self.projectiles {
             draw_cube(p.pos, vec3(0.4, 0.4, 0.4), None, Color::new(1.0, 0.6, 0.1, 1.0));
@@ -798,17 +856,47 @@ fn draw_mob(m: &Mob, atlas: &Texture2D, light: f32) {
                 }
             }
         }
-        MobKind::Slime => {
+        MobKind::Slime | MobKind::MagmaSlime => {
+            let magma = m.kind == MobKind::MagmaSlime;
             let sq = m.squash * 0.25;
             let sm = model * Mat4::from_scale(vec3(1.0 + sq * 0.5, 1.0 - sq, 1.0 + sq * 0.5));
-            let mut core = l(rgb(0.25, 0.6, 0.25));
+            let mut core = if magma { glow(rgb(1.0, 0.55, 0.1)) } else { l(rgb(0.25, 0.6, 0.25)) };
             core.a = 1.0;
             b.cuboid(&sm, vec3(-0.22, 0.2, -0.22), vec3(0.22, 0.6, 0.22), core);
-            b.cuboid(&sm, vec3(0.44, 0.55, 0.1), vec3(0.46, 0.68, 0.2), rgb(0.05, 0.1, 0.05));
-            b.cuboid(&sm, vec3(0.44, 0.55, -0.2), vec3(0.46, 0.68, -0.1), rgb(0.05, 0.1, 0.05));
-            let mut outer = l(rgb(0.45, 0.88, 0.4));
-            outer.a = 0.7;
+            let eye = if magma { glow(rgb(1.0, 0.9, 0.3)) } else { rgb(0.05, 0.1, 0.05) };
+            b.cuboid(&sm, vec3(0.44, 0.55, 0.1), vec3(0.46, 0.68, 0.2), eye);
+            b.cuboid(&sm, vec3(0.44, 0.55, -0.2), vec3(0.46, 0.68, -0.1), eye);
+            let mut outer = if magma { l(rgb(0.35, 0.12, 0.08)) } else { l(rgb(0.45, 0.88, 0.4)) };
+            outer.a = if magma { 0.85 } else { 0.7 };
             b.cuboid(&sm, vec3(-0.45, 0.0, -0.45), vec3(0.45, 0.9, 0.45), outer);
+        }
+        MobKind::Imp => {
+            let skin = l(rgb(0.62, 0.16, 0.12));
+            let dark = l(rgb(0.3, 0.08, 0.07));
+            for (z, a) in [(0.1, swing), (-0.1, -swing)] {
+                let lm = limb(&model, vec3(0.0, 0.6, z), a);
+                b.cuboid(&lm, vec3(-0.09, 0.0, z - 0.09), vec3(0.09, 0.6, z + 0.09), dark);
+            }
+            b.cuboid(&model, vec3(-0.14, 0.6, -0.22), vec3(0.14, 1.18, 0.22), skin);
+            for (z0, z1, a) in [(0.22, 0.36, -swing * 0.6), (-0.36, -0.22, swing * 0.6)] {
+                let lm = limb(&model, vec3(0.0, 1.1, 0.0), a);
+                b.cuboid(&lm, vec3(-0.07, 0.62, z0), vec3(0.07, 1.14, z1), skin);
+            }
+            b.cuboid(&model, vec3(-0.2, 1.18, -0.2), vec3(0.2, 1.56, 0.2), skin);
+            // horns
+            b.cuboid(&model, vec3(-0.04, 1.56, 0.1), vec3(0.04, 1.72, 0.17), l(rgb(0.15, 0.1, 0.08)));
+            b.cuboid(&model, vec3(-0.04, 1.56, -0.17), vec3(0.04, 1.72, -0.1), l(rgb(0.15, 0.1, 0.08)));
+            let eye = glow(rgb(1.0, 0.85, 0.2));
+            b.cuboid(&model, vec3(0.2, 1.38, 0.05), vec3(0.21, 1.44, 0.12), eye);
+            b.cuboid(&model, vec3(0.2, 1.38, -0.12), vec3(0.21, 1.44, -0.05), eye);
+            // small wings
+            let flap = (get_time() as f32 * 9.0).sin() * 0.4;
+            for (s, z) in [(1.0f32, 0.18), (-1.0, -0.18)] {
+                let wm = model
+                    * Mat4::from_translation(vec3(-0.14, 1.05, z))
+                    * Mat4::from_rotation_x(s * (0.5 + flap));
+                b.cuboid(&wm, vec3(-0.02, 0.0, 0.0), vec3(0.0, 0.35, 0.35 * s), dark);
+            }
         }
         MobKind::Guardian => {
             let stone = l(rgb(0.46, 0.46, 0.52));

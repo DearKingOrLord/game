@@ -11,12 +11,17 @@ pub const CS: i32 = 16; // chunk size (x, z)
 pub const CH: i32 = 128; // chunk height
 pub const SECTIONS: i32 = CH / CS;
 pub const SEA: i32 = 34;
+/// Underworld ceiling and lava sea level.
+pub const UW_TOP: i32 = 80;
+pub const UW_LAVA: i32 = 26;
 
 pub struct Chunk {
     pub blocks: Vec<u8>,
     /// Highest y of a light-blocking block per column (-1 if none).
     pub height: Vec<i16>,
     pub dirty: [bool; SECTIONS as usize],
+    /// Light-emitting blocks in this chunk: world position and level.
+    pub emitters: Vec<(i32, i32, i32, u8)>,
 }
 
 #[inline]
@@ -35,6 +40,33 @@ impl Chunk {
     fn set_raw(&mut self, x: i32, y: i32, z: i32, b: Block) {
         self.blocks[idx(x, y, z)] = b as u8;
     }
+    /// Rebuilds the light source list. Lava only counts where it touches air (lava seas are huge).
+    fn rebuild_emitters(&mut self, cx: i32, cz: i32) {
+        self.emitters.clear();
+        for y in 0..CH {
+            for z in 0..CS {
+                for x in 0..CS {
+                    let b = self.get(x, y, z);
+                    let l = b.light();
+                    if l == 0 {
+                        continue;
+                    }
+                    if b == Block::Lava {
+                        let open = |dx: i32, dy: i32, dz: i32| {
+                            let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                            !(0..CS).contains(&nx) || !(0..CS).contains(&nz) || !(0..CH).contains(&ny)
+                                || self.get(nx, ny, nz) == Block::Air
+                        };
+                        if !(open(0, 1, 0) || open(1, 0, 0) || open(-1, 0, 0) || open(0, 0, 1) || open(0, 0, -1)) {
+                            continue;
+                        }
+                    }
+                    self.emitters.push((cx * CS + x, y, cz * CS + z, l));
+                }
+            }
+        }
+    }
+
     fn recompute_height(&mut self, x: i32, z: i32) {
         let mut h = -1;
         for y in (0..CH).rev() {
@@ -49,6 +81,8 @@ impl Chunk {
 
 pub struct Generator {
     seed: u64,
+    /// 0 = overworld, 1 = underworld
+    pub dim: u8,
     continents: Perlin,
     hills: Perlin,
     mountains: Perlin,
@@ -67,9 +101,10 @@ enum Biome {
 }
 
 impl Generator {
-    pub fn new(seed: u64) -> Generator {
+    pub fn new(seed: u64, dim: u8) -> Generator {
         Generator {
             seed,
+            dim,
             continents: Perlin::new(seed),
             hills: Perlin::new(seed ^ 0xA1),
             mountains: Perlin::new(seed ^ 0xB2),
@@ -121,10 +156,75 @@ impl Generator {
     }
 
     pub fn generate(&self, cx: i32, cz: i32) -> Chunk {
+        let mut ch = if self.dim == 1 { self.generate_underworld(cx, cz) } else { self.generate_overworld(cx, cz) };
+        ch.rebuild_emitters(cx, cz);
+        ch
+    }
+
+    /// The underworld: a cavern between a lava sea and a rock ceiling.
+    fn generate_underworld(&self, cx: i32, cz: i32) -> Chunk {
         let mut ch = Chunk {
             blocks: vec![0; (CS * CS * CH) as usize],
             height: vec![-1; (CS * CS) as usize],
             dirty: [true; SECTIONS as usize],
+            emitters: Vec::new(),
+        };
+        let s = self.seed ^ 0x4E7;
+        for z in 0..CS {
+            for x in 0..CS {
+                let wx = cx * CS + x;
+                let wz = cz * CS + z;
+                for y in 0..=UW_TOP + 3 {
+                    let b = if y == 0 || y >= UW_TOP || (y <= 2 && hash3(s, wx, y, wz) < 0.5) {
+                        Block::Bedrock
+                    } else {
+                        let (fx, fy, fz) = (wx as f32, y as f32, wz as f32);
+                        let n = self.cave_a.noise3(fx / 36.0, fy / 22.0, fz / 36.0)
+                            + 0.4 * self.cave_b.noise3(fx / 14.0, fy / 10.0, fz / 14.0);
+                        let floor = ((30.0 - fy) / 12.0).max(0.0);
+                        let ceil = ((fy - 64.0) / 9.0).max(0.0);
+                        if n + floor + ceil > 0.3 {
+                            let r = hash3(s ^ 1, wx, y, wz);
+                            if y > 50 && hash3(s ^ 2, wx / 3, y / 3, wz / 3) > 0.94 && r > 0.3 {
+                                Block::Glowstone
+                            } else if r < 0.01 {
+                                Block::GoldOre
+                            } else if r > 0.9985 && y < 40 {
+                                Block::Crystal
+                            } else {
+                                Block::Hellstone
+                            }
+                        } else if y <= UW_LAVA {
+                            Block::Lava
+                        } else {
+                            Block::Air
+                        }
+                    };
+                    if b != Block::Air {
+                        ch.set_raw(x, y, z, b);
+                    }
+                }
+                // ash on exposed floors
+                for y in (UW_LAVA + 1..50).rev() {
+                    if ch.get(x, y, z) == Block::Hellstone && ch.get(x, y + 1, z) == Block::Air {
+                        if hash3(s ^ 3, wx / 4, 0, wz / 4) < 0.4 {
+                            ch.set_raw(x, y, z, Block::Ash);
+                        }
+                        break;
+                    }
+                }
+                ch.recompute_height(x, z);
+            }
+        }
+        ch
+    }
+
+    fn generate_overworld(&self, cx: i32, cz: i32) -> Chunk {
+        let mut ch = Chunk {
+            blocks: vec![0; (CS * CS * CH) as usize],
+            height: vec![-1; (CS * CS) as usize],
+            dirty: [true; SECTIONS as usize],
+            emitters: Vec::new(),
         };
         let s = self.seed;
         for z in 0..CS {
@@ -148,8 +248,14 @@ impl Generator {
                             Block::Air
                         }
                     } else if self.is_cave(wx, y, wz, h) {
-                        // deep caves get an obsidian floor
-                        if y < 5 { Block::Obsidian } else { Block::Air }
+                        // the deepest caves hold lava lakes with an obsidian crust
+                        if y <= 4 {
+                            Block::Lava
+                        } else if y == 5 && hash3(s ^ 0x0B5, wx, y, wz) < 0.3 {
+                            Block::Obsidian
+                        } else {
+                            Block::Air
+                        }
                     } else if y == h {
                         if h < SEA - 2 {
                             if hash3(s ^ 3, wx, 0, wz) < 0.3 { Block::Clay } else { Block::Gravel }
@@ -365,9 +471,13 @@ pub fn chunk_of(x: i32, z: i32) -> (i32, i32) {
 
 impl World {
     pub fn new(seed: u64) -> World {
+        World::new_dim(seed, 0)
+    }
+
+    pub fn new_dim(seed: u64, dim: u8) -> World {
         World {
             chunks: HashMap::new(),
-            generator: Generator::new(seed),
+            generator: Generator::new(seed, dim),
             seed,
             edits: HashMap::new(),
             edits_by_chunk: HashMap::new(),
@@ -425,6 +535,7 @@ impl World {
                     ch.recompute_height(x, z);
                 }
             }
+            ch.rebuild_emitters(cx, cz);
         }
         self.chunks.insert((cx, cz), ch);
         // neighbours may now show/hide border faces
@@ -441,9 +552,17 @@ impl World {
         }
         let (cx, cz) = chunk_of(x, z);
         let (lx, lz) = (x - cx * CS, z - cz * CS);
+        let lit_nearby = self.light_sources_near(x, y, z, 16);
         let Some(c) = self.chunks.get_mut(&(cx, cz)) else { return };
+        let old = c.get(lx, y, lz);
         c.set_raw(lx, y, lz, b);
         c.recompute_height(lx, lz);
+        if old.light() > 0 || b.light() > 0 {
+            c.emitters.retain(|e| (e.0, e.1, e.2) != (x, y, z));
+            if b.light() > 0 {
+                c.emitters.push((x, y, z, b.light()));
+            }
+        }
         self.edits.insert((x, y, z), b as u8);
         self.edits_by_chunk.entry((cx, cz)).or_default().insert((x, y, z));
         // Remesh this section and any neighbours touching the edited block.
@@ -465,6 +584,41 @@ impl World {
                 }
             }
         }
+        // block light can spread up to 15 blocks: refresh the area around light changes
+        if lit_nearby || old.light() > 0 || b.light() > 0 {
+            let lo = sec.saturating_sub(1);
+            let hi = (sec + 1).min(SECTIONS as usize - 1);
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(n) = self.chunks.get_mut(&(cx + dx, cz + dz)) {
+                        for s in lo..=hi {
+                            n.dirty[s] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Light sources in the 3x3 chunks around a position.
+    pub fn emitters_around(&self, x: i32, z: i32) -> impl Iterator<Item = &(i32, i32, i32, u8)> {
+        let (cx, cz) = chunk_of(x, z);
+        (-1..=1)
+            .flat_map(move |dz| (-1..=1).map(move |dx| (cx + dx, cz + dz)))
+            .filter_map(|k| self.chunks.get(&k))
+            .flat_map(|c| c.emitters.iter())
+    }
+
+    fn light_sources_near(&self, x: i32, y: i32, z: i32, r: i32) -> bool {
+        self.emitters_around(x, z).any(|e| (e.0 - x).abs() + (e.1 - y).abs() + (e.2 - z).abs() <= r)
+    }
+
+    /// Approximate block light (0..=15) at a point, ignoring walls. Used for mobs and spawning.
+    pub fn block_light_near(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.emitters_around(x, z)
+            .map(|e| (e.3 as i32 - ((e.0 - x).abs() + (e.1 - y).abs() + (e.2 - z).abs())).max(0) as u8)
+            .max()
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -530,8 +684,8 @@ mod tests {
 
     #[test]
     fn generation_is_deterministic() {
-        let a = Generator::new(7).generate(3, -2);
-        let b = Generator::new(7).generate(3, -2);
+        let a = Generator::new(7, 0).generate(3, -2);
+        let b = Generator::new(7, 0).generate(3, -2);
         assert_eq!(a.blocks, b.blocks);
     }
 
@@ -549,5 +703,20 @@ mod tests {
         w2.load_chunk(0, 0);
         assert_eq!(w2.get(5, 60, 5), Block::Brick);
         assert_eq!(w2.get(1, 1, 1), Block::Air);
+    }
+}
+
+#[cfg(test)]
+mod underworld_tests {
+    use super::*;
+
+    #[test]
+    fn underworld_has_lava_sea_and_ceiling() {
+        let c = Generator::new(5, 1).generate(0, 0);
+        let lava = c.blocks.iter().filter(|&&b| b == Block::Lava as u8).count();
+        assert!(lava > 0, "expected a lava sea");
+        assert_eq!(c.get(3, UW_TOP, 3), Block::Bedrock);
+        assert!(c.get(3, UW_TOP + 10, 3) == Block::Air);
+        assert!(!c.emitters.is_empty());
     }
 }

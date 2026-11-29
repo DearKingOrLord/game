@@ -27,8 +27,10 @@ impl Item {
     pub const SLIMEBALL: Item = Item(265);
     pub const SILK: Item = Item(266);
     pub const GUARDIAN_CORE: Item = Item(267);
-    const LAST_MISC: u16 = 267;
+    pub const HIDE: Item = Item(268);
+    const LAST_MISC: u16 = 268;
     const TOOL_BASE: u16 = 300;
+    const ARMOR_BASE: u16 = 400;
 
     pub fn block(b: Block) -> Item {
         Item(b as u16)
@@ -42,6 +44,29 @@ impl Item {
         (1..BLOCK_COUNT as u16).contains(&self.0)
             || (256..=Self::LAST_MISC).contains(&self.0)
             || (Self::TOOL_BASE..Self::TOOL_BASE + 16).contains(&self.0)
+            || (Self::ARMOR_BASE..Self::ARMOR_BASE + 16).contains(&self.0)
+    }
+
+    /// piece: 0 helmet, 1 chestplate, 2 leggings, 3 boots; tier: 0 hide, 1 iron, 2 gold, 3 crystal
+    pub fn armor(piece: u8, tier: u8) -> Item {
+        Item(Self::ARMOR_BASE + piece as u16 * 4 + tier as u16)
+    }
+
+    pub fn as_armor(self) -> Option<(u8, u8)> {
+        if (Self::ARMOR_BASE..Self::ARMOR_BASE + 16).contains(&self.0) {
+            let i = self.0 - Self::ARMOR_BASE;
+            Some(((i / 4) as u8, (i % 4) as u8))
+        } else {
+            None
+        }
+    }
+
+    /// Armor points this piece gives (a full set of the best armor gives 20).
+    pub fn armor_points(self) -> u8 {
+        match self.as_armor() {
+            Some((piece, tier)) => [[1, 2, 2, 3], [3, 6, 5, 8], [2, 5, 3, 6], [1, 2, 1, 3]][piece as usize][tier as usize],
+            None => 0,
+        }
     }
 
     pub fn as_block(self) -> Option<Block> {
@@ -80,6 +105,15 @@ impl Item {
             };
             return k[tier as usize].to_string();
         }
+        if let Some((piece, tier)) = self.as_armor() {
+            let mat = ["Кожан", "Железн", "Золот", "Кристальн"][tier as usize];
+            return match piece {
+                0 => format!("{}ый шлем", mat),
+                1 => format!("{}ый нагрудник", mat),
+                2 => format!("{}ые поножи", mat),
+                _ => format!("{}ые ботинки", mat),
+            };
+        }
         match self {
             Item::STICK => "Палка",
             Item::COAL => "Уголь",
@@ -93,6 +127,7 @@ impl Item {
             Item::SLIMEBALL => "Слизь",
             Item::SILK => "Паучий шёлк",
             Item::GUARDIAN_CORE => "Сердце Стража",
+            Item::HIDE => "Шкура",
             _ => "?",
         }
         .to_string()
@@ -107,6 +142,9 @@ impl Item {
         if let Some((kind, tier)) = self.as_tool() {
             return tile::TOOLS + kind as u16 * 4 + tier as u16;
         }
+        if let Some((piece, tier)) = self.as_armor() {
+            return tile::ARMOR + piece as u16 * 4 + tier as u16;
+        }
         match self {
             Item::STICK => tile::STICK,
             Item::COAL => tile::COAL_ITEM,
@@ -120,15 +158,20 @@ impl Item {
             Item::SLIMEBALL => tile::SLIMEBALL,
             Item::SILK => tile::SILK,
             Item::GUARDIAN_CORE => tile::GUARDIAN_CORE,
+            Item::HIDE => tile::HIDE,
             _ => tile::STICK,
         }
     }
 
     pub fn max_stack(self) -> u8 {
-        if self.as_tool().is_some() { 1 } else { 64 }
+        if self.as_tool().is_some() || self.as_armor().is_some() || self == Item::block(Block::Bed) { 1 } else { 64 }
     }
 
     pub fn max_durability(self) -> u16 {
+        if let Some((piece, tier)) = self.as_armor() {
+            let base = [5u16, 15, 7, 33][tier as usize];
+            return base * [11u16, 16, 15, 13][piece as usize];
+        }
         match self.as_tool() {
             Some((_, tier)) => [59, 131, 250, 1561][tier as usize],
             None => 0,
@@ -173,6 +216,7 @@ impl Item {
         let mut v: Vec<Item> = (1..BLOCK_COUNT).map(|b| Item(b as u16)).collect();
         v.extend((256..=Self::LAST_MISC).map(Item));
         v.extend((0..16).map(|i| Item(Self::TOOL_BASE + i)));
+        v.extend((0..16).map(|i| Item(Self::ARMOR_BASE + i)));
         v
     }
 }
@@ -200,11 +244,32 @@ pub type Slot = Option<Stack>;
 #[derive(Clone)]
 pub struct Inventory {
     pub slots: [Slot; 36],
+    /// helmet, chestplate, leggings, boots
+    pub armor: [Slot; 4],
 }
 
 impl Inventory {
     pub fn new() -> Inventory {
-        Inventory { slots: [None; 36] }
+        Inventory { slots: [None; 36], armor: [None; 4] }
+    }
+
+    pub fn armor_points(&self) -> u8 {
+        self.armor.iter().flatten().map(|s| s.item.armor_points()).sum()
+    }
+
+    /// Wears every armor piece by one hit. Returns true if any piece broke.
+    pub fn wear_armor(&mut self) -> bool {
+        let mut broke = false;
+        for a in self.armor.iter_mut() {
+            if let Some(s) = a {
+                s.damage += 1;
+                if s.damage >= s.item.max_durability() {
+                    *a = None;
+                    broke = true;
+                }
+            }
+        }
+        broke
     }
 
     /// Adds a stack, merging where possible. Returns how many items did not fit.
@@ -262,9 +327,11 @@ fn preferred_tool(b: Block) -> Option<ToolKind> {
     use Block::*;
     match b {
         Stone | Cobble | CoalOre | IronOre | GoldOre | Crystal | Sandstone | Brick | StoneBrick | Furnace
-        | Obsidian | Altar | Ice => Some(ToolKind::Pickaxe),
-        Log | Planks | CraftingTable | Chest => Some(ToolKind::Axe),
-        Dirt | Grass | Sand | Gravel | Snow | SnowGrass | Clay => Some(ToolKind::Shovel),
+        | Obsidian | Altar | Ice | Hellstone | IronBlock | GoldBlock | CrystalBlock | Gate | Glowstone => {
+            Some(ToolKind::Pickaxe)
+        }
+        Log | Planks | CraftingTable | Chest | Bed => Some(ToolKind::Axe),
+        Dirt | Grass | Sand | Gravel | Snow | SnowGrass | Clay | Ash => Some(ToolKind::Shovel),
         _ => None,
     }
 }
@@ -273,8 +340,8 @@ fn preferred_tool(b: Block) -> Option<ToolKind> {
 fn required_tier(b: Block) -> Option<u8> {
     use Block::*;
     match b {
-        Stone | Cobble | CoalOre | Sandstone | Brick | StoneBrick | Furnace => Some(0),
-        IronOre | GoldOre => Some(1),
+        Stone | Cobble | CoalOre | Sandstone | Brick | StoneBrick | Furnace | Hellstone | Gate => Some(0),
+        IronOre | GoldOre | IronBlock | GoldBlock | CrystalBlock => Some(1),
         Crystal => Some(2),
         Obsidian | Altar => Some(3),
         _ => None,
@@ -310,7 +377,7 @@ pub fn block_drops(b: Block, r: f32) -> Vec<Stack> {
     use Block::*;
     let one = |i: Item| vec![Stack::one(i)];
     match b {
-        Air | Water | Bedrock | TallGrass | Glass | Ice => vec![],
+        Air | Water | Lava | Bedrock | TallGrass | Glass | Ice => vec![],
         Stone => one(Item::block(Cobble)),
         Grass | SnowGrass => one(Item::block(Dirt)),
         CoalOre => one(Item::COAL),
@@ -361,6 +428,15 @@ pub fn recipes() -> Vec<Recipe> {
         recipe(&["SS", "SS"], &[('S', b(Sand))], b(Sandstone), 1),
         recipe(&["SS", "SS"], &[('S', b(Snow))], b(Ice), 1),
         recipe(&["GCG", "OOO"], &[('G', Item::GOLD_INGOT), ('C', Item::GEM), ('O', b(Obsidian))], b(Altar), 1),
+        recipe(&["C", "S"], &[('C', Item::COAL), ('S', s)], b(Torch), 4),
+        recipe(&["HHH", "PPP"], &[('H', Item::HIDE), ('P', b(Planks))], b(Bed), 1),
+        recipe(&["OGO", "GCG", "OGO"], &[('O', b(Obsidian)), ('G', Item::GOLD_INGOT), ('C', Item::GEM)], b(Gate), 1),
+        recipe(&["III", "III", "III"], &[('I', Item::IRON_INGOT)], b(IronBlock), 1),
+        recipe(&["III", "III", "III"], &[('I', Item::GOLD_INGOT)], b(GoldBlock), 1),
+        recipe(&["III", "III", "III"], &[('I', Item::GEM)], b(CrystalBlock), 1),
+        recipe(&["B"], &[('B', b(IronBlock))], Item::IRON_INGOT, 9),
+        recipe(&["B"], &[('B', b(GoldBlock))], Item::GOLD_INGOT, 9),
+        recipe(&["B"], &[('B', b(CrystalBlock))], Item::GEM, 9),
     ];
     let mats = [b(Planks), b(Cobble), Item::IRON_INGOT, Item::GEM];
     for (tier, m) in mats.iter().enumerate() {
@@ -370,6 +446,13 @@ pub fn recipes() -> Vec<Recipe> {
         v.push(recipe(&["MM", "MS", ".S"], &k, Item::tool(ToolKind::Axe, t), 1));
         v.push(recipe(&["M", "S", "S"], &k, Item::tool(ToolKind::Shovel, t), 1));
         v.push(recipe(&["M", "M", "S"], &k, Item::tool(ToolKind::Sword, t), 1));
+    }
+    let armor_mats = [Item::HIDE, Item::IRON_INGOT, Item::GOLD_INGOT, Item::GEM];
+    let shapes: [&[&str]; 4] = [&["MMM", "M.M"], &["M.M", "MMM", "MMM"], &["MMM", "M.M", "M.M"], &["M.M", "M.M"]];
+    for (tier, m) in armor_mats.iter().enumerate() {
+        for (piece, shape) in shapes.iter().enumerate() {
+            v.push(recipe(shape, &[('M', *m)], Item::armor(piece as u8, tier as u8), 1));
+        }
     }
     v
 }
@@ -462,5 +545,25 @@ mod tests {
         assert_eq!(inv.add(Stack::new(Item::COAL, 40)), 0);
         assert_eq!(inv.slots[0].unwrap().count, 64);
         assert_eq!(inv.slots[1].unwrap().count, 16);
+    }
+}
+
+#[cfg(test)]
+mod armor_tests {
+    use super::*;
+
+    #[test]
+    fn armor_and_torch_recipes() {
+        let rs = recipes();
+        let i = Some(Stack::one(Item::IRON_INGOT));
+        let chest = [i, None, i, i, i, i, i, i, i];
+        let out = craft(&chest, 3, &rs).unwrap().item;
+        assert_eq!(out.as_armor(), Some((1, 1)));
+        assert_eq!(out.armor_points(), 6);
+        let c = Some(Stack::one(Item::COAL));
+        let st = Some(Stack::one(Item::STICK));
+        let torch = craft(&[c, None, st, None], 2, &rs).unwrap();
+        assert_eq!(torch.item, Item::block(Block::Torch));
+        assert_eq!(torch.count, 4);
     }
 }

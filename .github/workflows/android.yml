@@ -16,16 +16,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Update Rust (the game uses the 2024 edition)
+      - name: Update Rust
         run: |
           rustup update stable
           rustup default stable
           rustup target add aarch64-linux-android armv7-linux-androideabi
           rustc --version
+          echo "cargo on PATH: $(which cargo) $(cargo --version)"
 
       - name: Build APK
         working-directory: kuboria
-        run: cargo quad-apk build --release
+        # the image pins an old toolchain; +stable makes cargo-quad-apk use the updated one
+        run: cargo +stable quad-apk build --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

@@ -1,5 +1,6 @@
 //! On-screen touch controls for phones and tablets.
 
+use crate::text;
 use macroquad::prelude::*;
 use std::collections::HashMap;
 
@@ -65,12 +66,12 @@ fn button_geom(b: Button) -> (Vec2, f32) {
 
 fn label(b: Button) -> &'static str {
     match b {
-        Button::Jump => "JUMP",
-        Button::Break => "BREAK",
-        Button::Place => "PLACE",
-        Button::Down => "DOWN",
-        Button::Fly => "FLY",
-        Button::Blocks => "E",
+        Button::Jump => "ПРЫЖОК",
+        Button::Break => "ЛОМАТЬ",
+        Button::Place => "СТАВИТЬ",
+        Button::Down => "ВНИЗ",
+        Button::Fly => "ПОЛЁТ",
+        Button::Blocks => "БЛОКИ",
         Button::Menu => "||",
     }
 }
@@ -202,9 +203,14 @@ impl TouchControls {
             draw_circle(c.x, c.y, rad, fill);
             draw_circle_lines(c.x, c.y, rad, 2.0, Color::new(1.0, 1.0, 1.0, 0.6));
             let text = label(b);
-            let size = (rad * 0.55).max(13.0);
-            let m = measure_text(text, None, size as u16, 1.0);
-            draw_text(text, c.x - m.width / 2.0, c.y + m.height / 2.0 - 1.0, size, WHITE);
+            // shrink long labels so they fit inside the circle
+            let mut size = (rad * 0.42).max(11.0);
+            let w = text::measure(text, size as u16).width;
+            if w > rad * 1.7 {
+                size *= rad * 1.7 / w;
+            }
+            let m = text::measure(text, size as u16);
+            text::draw(text, c.x - m.width / 2.0, c.y + m.height / 2.0 - 1.0, size, WHITE);
         }
     }
 }

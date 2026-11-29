@@ -73,6 +73,7 @@ python3 -m http.server -d web/dist 8080 # открыть http://<ip-компью
 - `src/player.rs` — физика игрока и луч выбора блока
 - `src/atlas.rs` — процедурные текстуры
 - `src/touch.rs` — сенсорное управление
+- `src/text.rs`, `assets/` — шрифт с кириллицей (JetBrains Mono, Apache 2.0)
 - `src/storage.rs` — сохранение (файл на ПК, localStorage в браузере)
 - `web/template.html`, `build_web.sh` — веб-версия
 - `src/blocks.rs` — типы блоков

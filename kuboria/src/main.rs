@@ -7,6 +7,7 @@ mod noise;
 mod player;
 mod render;
 mod storage;
+mod text;
 mod touch;
 mod world;
 
@@ -94,13 +95,13 @@ impl Game {
                 let mut pl = Player::new(vec3(p[0], p[1], p[2]));
                 pl.yaw = p[3];
                 pl.pitch = p[4];
-                (w, pl, t, "World loaded".to_string())
+                (w, pl, t, "Мир загружен".to_string())
             }
             None => {
                 let seed = noise::hash64((date::now() * 1000.0) as u64);
                 let w = World::new(seed);
                 let spawn = find_spawn(&w);
-                (w, Player::new(spawn), 0.08, format!("New world, seed {}", seed))
+                (w, Player::new(spawn), 0.08, format!("Новый мир, сид {}", seed))
             }
         };
         let spawn = find_spawn(&world);
@@ -153,8 +154,8 @@ impl Game {
         self.autosave_timer = 0.0;
         self.message = Some((
             match storage::save(&data) {
-                Ok(()) => format!("Saved to {}", storage::location()),
-                Err(e) => format!("Save failed: {}", e),
+                Ok(()) => format!("Сохранено: {}", storage::location()),
+                Err(e) => format!("Не удалось сохранить: {}", e),
             },
             3.0,
         ));
@@ -606,14 +607,14 @@ impl Game {
             draw_rectangle_lines(x, y0, slot, slot, 2.0, Color::new(0.6, 0.6, 0.6, 0.8));
             self.draw_icon(self.hotbar[i], x + pad, y0 + pad, slot - pad * 2.0);
             if !self.touch.active {
-                draw_text(&format!("{}", i + 1), x + 3.0, y0 + 13.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.6));
+                text::draw(&format!("{}", i + 1), x + 3.0, y0 + 13.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.6));
             }
         }
         let sx = x0 + self.selected as f32 * slot;
         draw_rectangle_lines(sx - 3.0, y0 - 3.0, slot + 6.0, slot + 6.0, 4.0, WHITE);
         let name = self.hotbar[self.selected].name();
-        let tw = measure_text(name, None, 24, 1.0).width;
-        draw_text(name, w / 2.0 - tw / 2.0, y0 - 14.0, 24.0, WHITE);
+        let tw = text::measure(name, 24).width;
+        text::draw(name, w / 2.0 - tw / 2.0, y0 - 14.0, 24.0, WHITE);
 
         if self.touch.active && self.screen == Screen::Playing {
             self.touch.draw(self.player.flying);
@@ -622,8 +623,8 @@ impl Game {
         if let Some((msg, t)) = &mut self.message {
             *t -= dt;
             let a = t.clamp(0.0, 1.0);
-            let tw = measure_text(msg.as_str(), None, 26, 1.0).width;
-            draw_text(msg.as_str(), w / 2.0 - tw / 2.0, 40.0, 26.0, Color::new(1.0, 1.0, 0.6, a));
+            let tw = text::measure(msg.as_str(), 26).width;
+            text::draw(msg.as_str(), w / 2.0 - tw / 2.0, 40.0, 26.0, Color::new(1.0, 1.0, 0.6, a));
             if *t <= 0.0 {
                 self.message = None;
             }
@@ -633,20 +634,20 @@ impl Game {
             let p = self.player.pos;
             let (cx, cz) = chunk_of(p.x.floor() as i32, p.z.floor() as i32);
             let target = raycast(&self.world, self.player.eye(), self.player.look_dir(), REACH)
-                .map(|h| format!("{} at {:?}", self.world.get(h.block.0, h.block.1, h.block.2).name(), h.block))
+                .map(|h| format!("{} в {:?}", self.world.get(h.block.0, h.block.1, h.block.2).name(), h.block))
                 .unwrap_or_else(|| "-".into());
             let lines = [
-                format!("Kuboria  {} fps", get_fps()),
+                format!("Kuboria  {} кадр/с", get_fps()),
                 format!("XYZ: {:.2} / {:.2} / {:.2}", p.x, p.y, p.z),
-                format!("Chunk: {} {}   loaded: {}  sections: {}", cx, cz, self.world.chunks.len(), self.renderer.section_count()),
-                format!("Draw calls: {}   render distance: {}", self.draw_calls, self.render_dist),
-                format!("Time: {:.2}   seed: {}", self.time_of_day, self.world.seed),
-                format!("Looking at: {}", target),
-                format!("Flying: {}  In water: {}", self.player.flying, self.player.in_water),
+                format!("Чанк: {} {}   загружено: {}  секций: {}", cx, cz, self.world.chunks.len(), self.renderer.section_count()),
+                format!("Вызовов отрисовки: {}   дальность: {}", self.draw_calls, self.render_dist),
+                format!("Время: {:.2}   сид: {}", self.time_of_day, self.world.seed),
+                format!("Смотрю на: {}", target),
+                format!("Полёт: {}  В воде: {}", if self.player.flying { "да" } else { "нет" }, if self.player.in_water { "да" } else { "нет" }),
             ];
             draw_rectangle(4.0, 4.0, 520.0, lines.len() as f32 * 22.0 + 10.0, Color::new(0.0, 0.0, 0.0, 0.5));
             for (i, l) in lines.iter().enumerate() {
-                draw_text(l, 10.0, 24.0 + i as f32 * 22.0, 20.0, WHITE);
+                text::draw(l, 10.0, 24.0 + i as f32 * 22.0, 20.0, WHITE);
             }
         }
 
@@ -654,24 +655,24 @@ impl Game {
             self.show_help -= dt;
             let lines: &[&str] = if self.touch.active {
                 &[
-                    "Left side: move (push far to run)",
-                    "Right side: drag to look",
-                    "BREAK - hold, PLACE - tap, tap hotbar to pick",
-                    "FLY, E - blocks, || - menu & save",
+                    "Левая сторона: ходьба (отведи дальше - бег)",
+                    "Правая сторона: веди пальцем - обзор",
+                    "ЛОМАТЬ - держать, СТАВИТЬ - нажать",
+                    "Нажми на ячейку внизу, чтобы выбрать блок",
                 ]
             } else {
                 &[
-                    "WASD - move   Mouse - look   Space - jump/swim   Shift - sneak",
-                    "Ctrl or R - sprint   F - fly   LMB - break   RMB - place   MMB - pick",
-                    "1-9 / wheel - hotbar   E - blocks   Esc - menu   F5 - save",
-                    "F3 - debug   +/- - render distance   F1 - toggle this help",
+                    "WASD - ходьба   Мышь - обзор   Пробел - прыжок   Shift - красться",
+                    "Ctrl или R - бег   F - полёт   ЛКМ - ломать   ПКМ - ставить",
+                    "1-9, колесо - выбор блока   E - блоки   Esc - меню   F5 - сохранить",
+                    "F3 - отладка   +/- - дальность   F1 - скрыть подсказку",
                 ]
             };
             let y = if self.show_debug { 200.0 } else { 10.0 };
-            let bw = lines.iter().map(|l| measure_text(l, None, 20, 1.0).width).fold(0.0, f32::max) + 20.0;
+            let bw = lines.iter().map(|l| text::measure(l, 20).width).fold(0.0, f32::max) + 20.0;
             draw_rectangle(4.0, y, bw, 100.0, Color::new(0.0, 0.0, 0.0, 0.45));
             for (i, l) in lines.iter().enumerate() {
-                draw_text(l, 12.0, y + 24.0 + i as f32 * 22.0, 20.0, WHITE);
+                text::draw(l, 12.0, y + 24.0 + i as f32 * 22.0, 20.0, WHITE);
             }
         }
     }
@@ -685,20 +686,20 @@ impl Game {
             Screen::Playing => false,
             Screen::Paused => {
                 draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.55));
-                let title = "Game Paused";
+                let title = "Пауза";
                 let web = cfg!(target_arch = "wasm32");
                 let buttons: &[&str] = if web {
-                    &["Back to Game", "Save World", "New World"]
+                    &["Продолжить", "Сохранить мир", "Новый мир"]
                 } else {
-                    &["Back to Game", "Save World", "New World", "Save and Quit"]
+                    &["Продолжить", "Сохранить мир", "Новый мир", "Сохранить и выйти"]
                 };
                 let bh = (h * 0.11).min(46.0);
                 let gap = bh * 1.25;
                 let total = gap * buttons.len() as f32;
                 let top = (h - total) / 2.0 + bh * 0.4;
                 let ts = (bh * 1.0).min(48.0);
-                let tw = measure_text(title, None, ts as u16, 1.0).width;
-                draw_text(title, w / 2.0 - tw / 2.0, top - bh * 0.6, ts, WHITE);
+                let tw = text::measure(title, ts as u16).width;
+                text::draw(title, w / 2.0 - tw / 2.0, top - bh * 0.6, ts, WHITE);
                 let mut result = false;
                 for (i, label) in buttons.iter().enumerate() {
                     let bw = (w * 0.7).min(320.0);
@@ -708,8 +709,8 @@ impl Game {
                     draw_rectangle(bx, by, bw, bh, if hover { Color::new(0.45, 0.5, 0.7, 0.95) } else { Color::new(0.25, 0.25, 0.3, 0.95) });
                     draw_rectangle_lines(bx, by, bw, bh, 2.0, Color::new(0.0, 0.0, 0.0, 0.8));
                     let fs = bh * 0.6;
-                    let lw = measure_text(label, None, fs as u16, 1.0).width;
-                    draw_text(label, w / 2.0 - lw / 2.0, by + bh * 0.67, fs, WHITE);
+                    let lw = text::measure(label, fs as u16).width;
+                    text::draw(label, w / 2.0 - lw / 2.0, by + bh * 0.67, fs, WHITE);
                     if hover && clicked {
                         match i {
                             0 => {
@@ -743,16 +744,16 @@ impl Game {
                 let py = (h / 2.0 - ph / 2.0).max(4.0);
                 draw_rectangle(px, py, pw, ph, Color::new(0.75, 0.75, 0.78, 0.95));
                 draw_rectangle_lines(px, py, pw, ph, 3.0, Color::new(0.2, 0.2, 0.2, 1.0));
-                let title = "Blocks - choose one for the selected hotbar slot";
-                let tsize = (22.0f32).min(22.0 * (pw - 30.0) / measure_text(title, None, 22, 1.0).width);
-                draw_text(title, px + 15.0, py + 28.0, tsize, Color::new(0.15, 0.15, 0.15, 1.0));
+                let title = "Блоки - выбери блок для текущей ячейки";
+                let tsize = (22.0f32).min(22.0 * (pw - 30.0) / text::measure(title, 22).width);
+                text::draw(title, px + 15.0, py + 28.0, tsize, Color::new(0.15, 0.15, 0.15, 1.0));
                 // "Done" button
                 let (dw, dh) = (120.0, 34.0);
                 let (dx, dy) = (px + pw / 2.0 - dw / 2.0, py + ph - dh - 10.0);
                 let dhover = mx >= dx && mx <= dx + dw && my >= dy && my <= dy + dh;
                 draw_rectangle(dx, dy, dw, dh, if dhover { Color::new(0.45, 0.5, 0.7, 1.0) } else { Color::new(0.3, 0.3, 0.35, 1.0) });
-                let dwid = measure_text("Done", None, 24, 1.0).width;
-                draw_text("Done", dx + dw / 2.0 - dwid / 2.0, dy + 24.0, 24.0, WHITE);
+                let dwid = text::measure("Готово", 24).width;
+                text::draw("Готово", dx + dw / 2.0 - dwid / 2.0, dy + 24.0, 24.0, WHITE);
                 if dhover && clicked {
                     self.screen = Screen::Playing;
                     self.set_grab(true);
@@ -776,8 +777,8 @@ impl Game {
                     }
                 }
                 if let Some(n) = hover_name.filter(|_| !self.touch.active) {
-                    draw_rectangle(mx + 12.0, my - 26.0, measure_text(n, None, 22, 1.0).width + 12.0, 28.0, Color::new(0.1, 0.05, 0.2, 0.9));
-                    draw_text(n, mx + 18.0, my - 6.0, 22.0, WHITE);
+                    draw_rectangle(mx + 12.0, my - 26.0, text::measure(n, 22).width + 12.0, 28.0, Color::new(0.1, 0.05, 0.2, 0.9));
+                    text::draw(n, mx + 18.0, my - 6.0, 22.0, WHITE);
                 }
                 false
             }
@@ -800,7 +801,7 @@ impl Game {
                 self.world.load_chunk(pcx + dx, pcz + dz);
             }
         }
-        self.message = Some((format!("New world, seed {}", seed), 4.0));
+        self.message = Some((format!("Новый мир, сид {}", seed), 4.0));
     }
 }
 
@@ -836,6 +837,7 @@ fn draw_crack(atlas: &Texture2D, p: (i32, i32, i32), tile_id: u16) {
 #[macroquad::main(window_conf)]
 async fn main() {
     let new_world = std::env::args().any(|a| a == "--new");
+    text::init();
     let mut game = Game::new(new_world);
     game.set_grab(true);
     prevent_quit();

@@ -32,7 +32,7 @@ mod imp {
         if ok == 1 {
             Ok(())
         } else {
-            Err("browser storage is unavailable".into())
+            Err("память браузера недоступна".into())
         }
     }
 
@@ -47,7 +47,7 @@ mod imp {
     }
 
     pub fn location() -> &'static str {
-        "browser storage"
+        "память браузера"
     }
 
     /// Lets the JS plugin loader confirm the plugin is wired up.

@@ -1,0 +1,32 @@
+//! Text drawing with an embedded font that has Cyrillic letters.
+
+use macroquad::prelude::*;
+use std::cell::RefCell;
+
+thread_local! {
+    static FONT: RefCell<Option<Font>> = const { RefCell::new(None) };
+}
+
+pub fn init() {
+    let font = load_ttf_font_from_bytes(include_bytes!("../assets/JetBrainsMono-Bold.ttf")).ok();
+    FONT.with(|f| *f.borrow_mut() = font);
+}
+
+fn with_font<R>(f: impl FnOnce(Option<&Font>) -> R) -> R {
+    FONT.with(|cell| f(cell.borrow().as_ref()))
+}
+
+pub fn draw(text: &str, x: f32, y: f32, size: f32, color: Color) {
+    with_font(|font| {
+        draw_text_ex(
+            text,
+            x,
+            y,
+            TextParams { font, font_size: size.round().max(1.0) as u16, color, ..Default::default() },
+        );
+    });
+}
+
+pub fn measure(text: &str, size: u16) -> TextDimensions {
+    with_font(|font| measure_text(text, font, size.max(1), 1.0))
+}

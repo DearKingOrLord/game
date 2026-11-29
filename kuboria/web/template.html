@@ -3,7 +3,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Silkscreen:wght@400;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@500;700&display=swap">
 <style>
 /* Layout: one full-screen canvas; a start card floats over it until the game runs. */
 :root {
@@ -13,7 +13,7 @@
   --soil: #8a5e3c;
   --paper: #eef3e6;
   --muted: #a9b8a0;
-  --font-display: "Silkscreen", ui-monospace, "Courier New", monospace;
+  --font-display: "Pixelify Sans", ui-monospace, "Courier New", monospace;
   --font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   color-scheme: dark;
 }
@@ -47,6 +47,7 @@ h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(2.4rem
 .keys { margin: 0; font-size: 0.85rem; color: var(--muted); line-height: 1.6; }
 .rotate { display: none; margin: 0; color: var(--paper); font-size: 0.95rem; }
 @media (orientation: portrait) and (max-width: 700px) { .rotate { display: block; } }
+@media (max-height: 420px) { .sub { display: none; } .card { gap: 10px; } }
 #status { min-height: 1.4em; margin: 0; font-size: 0.9rem; color: var(--muted); }
 #status.error { color: #ff9a8a; }
 </style>
@@ -55,10 +56,10 @@ h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(2.4rem
 <div id="start">
   <div class="card">
     <h1>Kuboria</h1>
-    <p class="sub">A block world to dig, build and explore. Your world is saved in this browser.</p>
-    <button id="play" type="button">Play</button>
-    <p class="rotate">Turn your phone sideways for the best view.</p>
-    <p class="keys">Phone: left thumb moves, right thumb looks, buttons for jump, break and place.<br>Computer: WASD, mouse, left click breaks, right click places, E for blocks.</p>
+    <p class="sub">Мир из блоков: копай, строй, исследуй. Мир сохраняется в этом браузере.</p>
+    <button id="play" type="button">Играть</button>
+    <p class="rotate">Поверни телефон горизонтально — так удобнее играть.</p>
+    <p class="keys">Телефон: левый палец — ходьба, правый — обзор, кнопки для прыжка, ломания и установки блоков.<br>Компьютер: WASD, мышь, левая кнопка ломает, правая ставит, E — блоки.</p>
     <p id="status"></p>
   </div>
 </div>
@@ -107,7 +108,7 @@ var statusEl = document.getElementById("status");
 function fail(msg) { statusEl.textContent = msg; statusEl.className = "error"; }
 
 function startGame() {
-  statusEl.textContent = "Loading world...";
+  statusEl.textContent = "Загружаю мир...";
   register_plugins(plugins);
   fetch("kuboria.wasm")
     .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
@@ -121,7 +122,7 @@ function startGame() {
       canvas.focus();
       inst.exports.main();
     })
-    .catch(function (e) { fail("The game could not start: " + e.message); console.error(e); });
+    .catch(function (e) { fail("Игра не запустилась: " + e.message); console.error(e); });
 }
 
 document.getElementById("play").addEventListener("click", function () {

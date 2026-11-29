@@ -35,7 +35,8 @@ fn window_conf() -> Conf {
         window_title: "Kuboria".to_owned(),
         window_width: 1280,
         window_height: 720,
-        sample_count: if cfg!(target_arch = "wasm32") { 1 } else { 4 },
+        sample_count: if cfg!(any(target_arch = "wasm32", target_os = "android")) { 1 } else { 4 },
+        fullscreen: cfg!(target_os = "android"),
         // render at the screen's full resolution (on the web the page caps it by the quality setting)
         high_dpi: cfg!(target_arch = "wasm32") || storage::quality() > 0,
         ..Default::default()
@@ -47,6 +48,7 @@ type Pos = (i32, i32, i32);
 #[derive(PartialEq, Clone, Copy)]
 enum Screen {
     Title,
+    Worlds,
     NewWorld,
     Playing,
     Paused,
@@ -89,7 +91,14 @@ struct Game {
     difficulty: Difficulty,
     spawn: Vec3,
     screen: Screen,
-    has_save: bool,
+    /// id of the saved world being played (None on the title screen backdrop)
+    world_id: Option<u32>,
+    world_name: String,
+    /// (id, name, mode) shown on the world list
+    world_list: Vec<(u32, String, GameMode)>,
+    list_pick: Option<usize>,
+    list_scroll: usize,
+    confirm_delete: bool,
     new_mode: GameMode,
     new_difficulty: Difficulty,
     time_of_day: f32,
@@ -165,11 +174,9 @@ impl Game {
         let atlas_tex = Texture2D::from_rgba8(size, size, &atlas.pixels);
         atlas_tex.set_filter(FilterMode::Nearest);
 
-        let loaded = storage::load().and_then(|d| save::load(&d).ok());
-        let has_save = loaded.is_some();
-        let (world, mut ps) = match loaded {
-            Some(x) => x,
-            None => {
+        // a fresh random world is the title screen's backdrop; saved worlds open from the world list
+        let (world, mut ps) = {
+            {
                 let w = World::new(new_seed());
                 let spawn = find_spawn(&w);
                 let ps = PlayerSave {
@@ -186,6 +193,7 @@ impl Game {
                     time: 0.1,
                     dim: 0,
                     other: None,
+                    name: String::new(),
                 };
                 (w, ps)
             }
@@ -210,11 +218,16 @@ impl Game {
             difficulty: ps.difficulty,
             spawn: ps.spawn,
             screen: Screen::Title,
-            has_save,
+            world_id: None,
+            world_name: String::new(),
+            world_list: Vec::new(),
+            list_pick: None,
+            list_scroll: 0,
+            confirm_delete: false,
             new_mode: GameMode::Survival,
             new_difficulty: Difficulty::Normal,
             time_of_day: ps.time,
-            render_dist: if cfg!(target_arch = "wasm32") { 8 } else { 12 },
+            render_dist: if cfg!(any(target_arch = "wasm32", target_os = "android")) { 8 } else { 12 },
             show_debug: false,
             mining: None,
             place_cooldown: 0.0,
@@ -269,16 +282,15 @@ impl Game {
             time: self.time_of_day,
             dim: self.dim,
             other: None,
+            name: self.world_name.clone(),
         }
     }
 
     fn save(&mut self, show: bool) {
-        if !self.has_save {
-            return;
-        }
+        let Some(id) = self.world_id else { return };
         let data = save::save(&self.world, &self.player_save(), self.other_world.as_ref());
         self.autosave_timer = 0.0;
-        let r = storage::save(&data);
+        let r = storage::save(id, &data);
         if show {
             self.message = Some((
                 match r {
@@ -341,10 +353,59 @@ impl Game {
             }
         }
         self.preload();
-        self.has_save = true;
+        let id = storage::list().into_iter().max().unwrap_or(0) + 1;
+        self.world_id = Some(id);
+        self.world_name = format!("Мир {}", id);
         self.help_timer = 15.0;
         self.save(false);
         self.msg(format!("Новый мир: {}", mode.name()));
+    }
+
+    fn refresh_world_list(&mut self) {
+        self.world_list = storage::list()
+            .into_iter()
+            .filter_map(|id| {
+                let data = storage::load(id)?;
+                let (name, mode) = save::peek(&data)?;
+                Some((id, name, mode))
+            })
+            .collect();
+        // newest first
+        self.world_list.reverse();
+        self.list_pick = if self.world_list.is_empty() { None } else { Some(0) };
+        self.list_scroll = 0;
+        self.confirm_delete = false;
+    }
+
+    /// Opens a saved world. Returns false if it could not be read.
+    fn load_world(&mut self, id: u32) -> bool {
+        let Some((world, mut ps)) = storage::load(id).and_then(|d| save::load(&d).ok()) else {
+            self.msg("Не удалось открыть мир");
+            return false;
+        };
+        self.renderer.clear(ctx());
+        self.entities = Entities::new(world.seed ^ (ps.dim as u64 * 7919 + 1));
+        self.world = world;
+        self.other_world = ps.other.take();
+        self.dim = ps.dim;
+        self.player = Player::new(ps.pos);
+        self.player.yaw = ps.yaw;
+        self.player.pitch = ps.pitch;
+        self.player.health = ps.health;
+        self.player.hunger = ps.hunger;
+        self.inv = ps.inventory;
+        self.selected = ps.selected as usize;
+        self.mode = ps.mode;
+        self.difficulty = ps.difficulty;
+        self.spawn = ps.spawn;
+        self.time_of_day = ps.time;
+        self.world_id = Some(id);
+        self.world_name = ps.name;
+        self.cursor = None;
+        self.craft_grid = [None; 9];
+        self.mining = None;
+        self.preload();
+        true
     }
 
     fn respawn(&mut self) {
@@ -1000,8 +1061,9 @@ impl Game {
             }
         } else {
             // one life: the world is gone
-            let _ = storage::save(&[]);
-            self.has_save = false;
+            if let Some(id) = self.world_id.take() {
+                storage::delete(id);
+            }
         }
         self.screen = Screen::Dead;
         self.set_grab(false);
@@ -1271,7 +1333,7 @@ impl Game {
             draw_rectangle(w / 2.0 - 1.0, h / 2.0 - 9.0, 2.0, 18.0, c);
         }
 
-        if matches!(self.screen, Screen::Title | Screen::NewWorld) {
+        if matches!(self.screen, Screen::Title | Screen::Worlds | Screen::NewWorld) {
             return;
         }
 
@@ -1442,26 +1504,92 @@ impl Game {
                 let ts = (h * 0.14).min(72.0);
                 ui::centered_text("KUBORIA", w / 2.0, h * 0.2 + ts * 0.5, ts, Color::new(0.95, 0.92, 0.8, 1.0));
                 ui::centered_text("мир из блоков", w / 2.0, h * 0.2 + ts * 0.95, ts * 0.3, Color::new(1.0, 0.9, 0.3, 1.0));
-                let web = cfg!(target_arch = "wasm32");
-                let n = if web { 2 } else { 3 };
+                let web = cfg!(any(target_arch = "wasm32", target_os = "android"));
+                let n = if web { 1 } else { 2 };
                 let (bx, top, bw, bh) = self.menu_button_layout(n);
                 let top = top.max(h * 0.2 + ts * 1.3);
                 let gap = bh * 1.22;
-                let cont = if self.has_save {
-                    format!("Продолжить ({})", self.mode.name())
-                } else {
-                    "Продолжить".to_string()
-                };
-                if ui::button(Rect::new(bx, top, bw, bh), &cont, self.has_save) {
-                    self.screen = Screen::Playing;
-                    self.help_timer = 10.0;
-                    self.set_grab(true);
+                if ui::button(Rect::new(bx, top, bw, bh), "Играть", true) {
+                    self.refresh_world_list();
+                    self.screen = if self.world_list.is_empty() { Screen::NewWorld } else { Screen::Worlds };
                 }
-                if ui::button(Rect::new(bx, top + gap, bw, bh), "Новый мир", true) {
+                if !web && ui::button(Rect::new(bx, top + gap, bw, bh), "Выход", true) {
+                    return true;
+                }
+                false
+            }
+            Screen::Worlds => {
+                draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.6));
+                let (bx, _, bw, bh) = self.menu_button_layout(6);
+                let gap = bh * 1.12;
+                ui::centered_text("Мои миры", w / 2.0, bh * 0.9, bh * 0.65, WHITE);
+                // rows that fit between the title and the bottom buttons
+                let list_top = bh * 1.3;
+                let list_bottom = h - bh * 2.6;
+                let rows = (((list_bottom - list_top) / gap).floor() as usize).max(1);
+                let total = self.world_list.len();
+                self.list_scroll = self.list_scroll.min(total.saturating_sub(rows));
+                let arrow_w = bh;
+                for row in 0..rows.min(total) {
+                    let i = self.list_scroll + row;
+                    let (_, name, mode) = &self.world_list[i];
+                    let label = format!("{}   ·   {}", name, mode.name());
+                    let label = if self.list_pick == Some(i) { format!("> {} <", label) } else { label };
+                    let r = Rect::new(bx, list_top + row as f32 * gap, bw - arrow_w - 6.0, bh);
+                    if ui::button(r, &label, true) {
+                        if self.list_pick == Some(i) {
+                            // second tap on the same world opens it
+                            let id = self.world_list[i].0;
+                            if self.load_world(id) {
+                                self.screen = Screen::Playing;
+                                self.help_timer = 10.0;
+                                self.set_grab(true);
+                            }
+                            return false;
+                        }
+                        self.list_pick = Some(i);
+                        self.confirm_delete = false;
+                    }
+                }
+                let ax = bx + bw - arrow_w;
+                if ui::button(Rect::new(ax, list_top, arrow_w, bh), "^", self.list_scroll > 0) {
+                    self.list_scroll -= 1;
+                }
+                let can_down = self.list_scroll + rows < total;
+                if ui::button(Rect::new(ax, list_top + gap, arrow_w, bh), "v", can_down) {
+                    self.list_scroll += 1;
+                }
+                let by = h - bh * 2.4;
+                let third = (bw - 16.0) / 3.0;
+                let picked = self.list_pick.filter(|&i| i < total);
+                if ui::button(Rect::new(bx, by, third, bh), "Играть", picked.is_some()) {
+                    let id = self.world_list[picked.unwrap()].0;
+                    if self.load_world(id) {
+                        self.screen = Screen::Playing;
+                        self.help_timer = 10.0;
+                        self.set_grab(true);
+                    }
+                    return false;
+                }
+                if ui::button(Rect::new(bx + third + 8.0, by, third, bh), "Новый мир", true) {
                     self.screen = Screen::NewWorld;
                 }
-                if !web && ui::button(Rect::new(bx, top + gap * 2.0, bw, bh), "Выход", true) {
-                    return true;
+                let del_label = if self.confirm_delete { "Точно удалить?" } else { "Удалить" };
+                if ui::button(Rect::new(bx + (third + 8.0) * 2.0, by, third, bh), del_label, picked.is_some()) {
+                    if self.confirm_delete {
+                        let id = self.world_list[picked.unwrap()].0;
+                        storage::delete(id);
+                        if self.world_id == Some(id) {
+                            self.world_id = None;
+                        }
+                        self.refresh_world_list();
+                        self.msg("Мир удалён");
+                    } else {
+                        self.confirm_delete = true;
+                    }
+                }
+                if ui::button(Rect::new(bx, by + bh * 1.15, bw, bh), "Назад", true) {
+                    self.screen = Screen::Title;
                 }
                 false
             }
@@ -1492,7 +1620,8 @@ impl Game {
                 }
                 y += gap;
                 if ui::button(Rect::new(bx, y, half, bh), "Назад", true) {
-                    self.screen = Screen::Title;
+                    self.refresh_world_list();
+                    self.screen = if self.world_list.is_empty() { Screen::Title } else { Screen::Worlds };
                 }
                 if ui::button(Rect::new(bx + half + 8.0, y, half, bh), "Создать мир", true) {
                     self.new_world(self.new_mode, self.new_difficulty);
@@ -1505,27 +1634,47 @@ impl Game {
                 draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.55));
                 let (bx, top, bw, bh) = self.menu_button_layout(5);
                 let gap = bh * 1.22;
-                ui::centered_text("Пауза", w / 2.0, top - bh * 0.4, bh * 0.8, WHITE);
+                let half = (bw - 8.0) / 2.0;
+                ui::centered_text(&self.world_name, w / 2.0, top - bh * 0.4, bh * 0.7, WHITE);
                 if ui::button(Rect::new(bx, top, bw, bh), "Продолжить", true) {
                     self.screen = Screen::Playing;
                     self.set_grab(true);
                 }
+                // game mode can be switched right in the world (hardcore stays hardcore)
                 let hc = self.mode == GameMode::Hardcore;
-                if ui::button(Rect::new(bx, top + gap, bw, bh), &format!("Сложность: {}", self.difficulty.name()), !hc) {
+                if ui::button(Rect::new(bx, top + gap, half, bh), &format!("Режим: {}", self.mode.name()), !hc) {
+                    self.mode = match self.mode {
+                        GameMode::Survival => GameMode::Creative,
+                        GameMode::Creative => GameMode::Adventure,
+                        _ => GameMode::Survival,
+                    };
+                    if !self.mode.creative() {
+                        self.player.flying = false;
+                    }
+                    self.msg(format!("Режим игры: {}", self.mode.name()));
+                }
+                if ui::button(Rect::new(bx + half + 8.0, top + gap, half, bh), &format!("Сложность: {}", self.difficulty.name()), !hc) {
                     self.difficulty = self.difficulty.next();
                 }
-                let max_rd = if cfg!(target_arch = "wasm32") { 16 } else { 24 };
-                let half = (bw - 8.0) / 2.0;
-                if ui::button(Rect::new(bx, top + gap * 2.0, half, bh), &format!("Дальность: {}", self.render_dist), true) {
-                    self.render_dist = if self.render_dist >= max_rd { 4 } else { self.render_dist + 2 };
+                let max_rd = if cfg!(any(target_arch = "wasm32", target_os = "android")) { 16 } else { 24 };
+                let rd = ui::slider(
+                    Rect::new(bx, top + gap * 2.0, bw, bh),
+                    &format!("Дальность прорисовки: {}", self.render_dist),
+                    self.render_dist,
+                    3,
+                    max_rd,
+                );
+                if rd != self.render_dist {
+                    self.render_dist = rd;
+                    self.fps_low_timer = 0.0;
                 }
                 let q = storage::quality();
                 let qn = ["Обычная", "Высокая", "Ультра"][q as usize];
-                if ui::button(Rect::new(bx + half + 8.0, top + gap * 2.0, half, bh), &format!("Графика: {}", qn), true) {
+                if ui::button(Rect::new(bx, top + gap * 3.0, half, bh), &format!("Графика: {}", qn), true) {
                     storage::set_quality((q + 1) % 3);
                     self.msg("Графика сменится после перезапуска игры");
                 }
-                if ui::button(Rect::new(bx, top + gap * 3.0, bw, bh), "Сохранить", true) {
+                if ui::button(Rect::new(bx + half + 8.0, top + gap * 3.0, half, bh), "Сохранить", true) {
                     self.save(true);
                 }
                 if ui::button(Rect::new(bx, top + gap * 4.0, bw, bh), "Сохранить и выйти в меню", true) {
@@ -1548,7 +1697,7 @@ impl Game {
                     if ui::button(Rect::new(bx, top + gap * 0.5, bw, bh), "Возродиться", true) {
                         self.respawn();
                     }
-                    if ui::button(Rect::new(bx, top + gap * 1.5, bw, bh), "Главное меню", true) {
+                    if ui::button(Rect::new(bx, top + gap * 1.5, bw, bh), "Выйти в меню", true) {
                         self.player.health = 20.0;
                         self.player.hunger = 20.0;
                         self.player.pos = self.spawn;
@@ -2100,7 +2249,7 @@ async fn main() {
         frame += 1;
         let dt = get_frame_time().min(0.05);
         let (_, daylight, _, _) = game.sky();
-        let in_menu = matches!(game.screen, Screen::Title | Screen::NewWorld);
+        let in_menu = matches!(game.screen, Screen::Title | Screen::Worlds | Screen::NewWorld);
         let frozen = in_menu || game.screen == Screen::Paused;
         if !frozen || game.screen == Screen::Title {
             game.time_of_day = (game.time_of_day + dt / DAY_LENGTH).fract();

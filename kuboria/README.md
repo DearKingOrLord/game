@@ -17,6 +17,18 @@ cargo run --release -- --new  # новый мир со случайным сид
 
 На Linux могут понадобиться пакеты `libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev`.
 
+## APK для Android
+
+APK собирается автоматически на GitHub (вкладка **Actions → Android APK**) при каждом изменении
+в `main`. Готовый файл лежит в разделе **Artifacts** запуска (`kuboria-apk`, внутри zip — `kuboria.apk`).
+Установка: скачать на телефон, разрешить установку из неизвестных источников, открыть файл.
+
+Собрать самому (нужен Docker):
+
+```bash
+docker run --rm -v $(pwd):/root/src -w /root/src/kuboria notfl3/cargo-apk cargo quad-apk build --release
+```
+
 ## На телефоне (в браузере)
 
 Игра собирается в WebAssembly и работает в браузере телефона с сенсорным управлением:

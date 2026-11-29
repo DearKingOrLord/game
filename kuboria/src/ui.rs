@@ -85,6 +85,28 @@ pub fn button(r: Rect, label: &str, enabled: bool) -> bool {
     enabled && hover && is_mouse_button_pressed(MouseButton::Left)
 }
 
+/// Horizontal slider for whole numbers; drag or tap anywhere on it. Returns the new value.
+pub fn slider(r: Rect, label: &str, value: i32, min: i32, max: i32) -> i32 {
+    draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, Color::new(0.05, 0.05, 0.05, 1.0));
+    draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.22, 0.22, 0.24, 0.98));
+    let f = (value - min) as f32 / (max - min).max(1) as f32;
+    let knob_w = (r.h * 0.45).max(10.0);
+    let kx = r.x + f * (r.w - knob_w);
+    draw_rectangle(r.x, r.y, kx - r.x + knob_w / 2.0, r.h, Color::new(0.3, 0.42, 0.62, 0.9));
+    draw_rectangle(kx, r.y - 1.0, knob_w, r.h + 2.0, Color::new(0.78, 0.78, 0.78, 1.0));
+    bevel(Rect::new(kx, r.y - 1.0, knob_w, r.h + 2.0), Color::new(1.0, 1.0, 1.0, 0.6), Color::new(0.0, 0.0, 0.0, 0.45), 2.0);
+    let size = (r.h * 0.46).min(24.0);
+    let m = text::measure(label, size as u16);
+    shadow_text(label, r.x + r.w / 2.0 - m.width / 2.0, r.y + r.h / 2.0 + m.height / 2.0, size, WHITE);
+    let (mx, my) = mouse();
+    let grab = Rect::new(r.x - 10.0, r.y - 6.0, r.w + 20.0, r.h + 12.0);
+    if is_mouse_button_down(MouseButton::Left) && grab.contains(vec2(mx, my)) {
+        let t = ((mx - r.x - knob_w / 2.0) / (r.w - knob_w)).clamp(0.0, 1.0);
+        return min + (t * (max - min) as f32).round() as i32;
+    }
+    value
+}
+
 pub fn shadow_text(t: &str, x: f32, y: f32, size: f32, col: Color) {
     text::draw(t, x + size * 0.08, y + size * 0.08, size, Color::new(0.0, 0.0, 0.0, 0.7 * col.a));
     text::draw(t, x, y, size, col);

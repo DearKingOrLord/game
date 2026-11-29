@@ -1,0 +1,35 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "kuboria/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    # Android SDK, NDK and cargo-quad-apk come with this image (made for macroquad games)
+    container: notfl3/cargo-apk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update Rust (the game uses the 2024 edition)
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          rustc --version
+
+      - name: Build APK
+        working-directory: kuboria
+        run: cargo quad-apk build --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kuboria-apk
+          path: kuboria/target/android-artifacts/release/apk/*.apk
+          if-no-files-found: error

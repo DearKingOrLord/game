@@ -5,3 +5,20 @@ edition = "2024"
 
 [dependencies]
 macroquad = "0.4"
+
+[profile.release]
+opt-level = 3
+
+# Android build (cargo quad-apk build --release), see .github/workflows/android.yml
+[package.metadata.android]
+package_name = "rust.kuboria"
+label = "Kuboria"
+fullscreen = true
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
+min_sdk_version = 21
+target_sdk_version = 30
+opengles_version_major = 2
+opengles_version_minor = 0
+
+[package.metadata.android.activity_attributes]
+"android:screenOrientation" = "userLandscape"

@@ -99,6 +99,7 @@ pub struct PlayerSave {
     pub dim: u8,
     /// the dimension the player is not in
     pub other: Option<World>,
+    pub name: String,
 }
 
 struct W(Vec<u8>);
@@ -182,7 +183,11 @@ impl<'a> R<'a> {
 
 pub fn save(world: &World, p: &PlayerSave, other: Option<&World>) -> Vec<u8> {
     let mut w = W(Vec::with_capacity(4096 + world.edits.len() * 11));
-    w.0.extend_from_slice(b"KUBO3");
+    w.0.extend_from_slice(b"KUBO4");
+    let name = p.name.as_bytes();
+    let n = name.len().min(60);
+    w.u8(n as u8);
+    w.0.extend_from_slice(&name[..n]);
     w.0.extend_from_slice(&world.seed.to_le_bytes());
     w.f32(p.time);
     w.vec3(p.pos);
@@ -247,6 +252,28 @@ fn write_world(w: &mut W, world: &World) {
     }
 }
 
+/// Name and game mode of a save, read without loading the world (for the world list).
+pub fn peek(data: &[u8]) -> Option<(String, GameMode)> {
+    if data.starts_with(b"KUBO1") {
+        return Some(("Мой мир".into(), GameMode::Creative));
+    }
+    let v4 = data.starts_with(b"KUBO4");
+    if !(v4 || data.starts_with(b"KUBO3") || data.starts_with(b"KUBO2")) {
+        return None;
+    }
+    let mut r = R { d: data, p: 5 };
+    let name = if v4 {
+        let n = r.u8().ok()? as usize;
+        String::from_utf8_lossy(r.take(n).ok()?).into_owned()
+    } else {
+        "Мой мир".into()
+    };
+    // seed, time, pos(3), yaw, pitch, health, hunger, spawn(3)
+    r.take(8 + 4 * 11).ok()?;
+    let mode = GameMode::from_u8(r.u8().ok()?);
+    Some((name, mode))
+}
+
 pub fn load(data: &[u8]) -> Res<(World, PlayerSave)> {
     if data.starts_with(b"KUBO1") {
         // first version: only edits and position; treat it as a creative world
@@ -268,14 +295,22 @@ pub fn load(data: &[u8]) -> Res<(World, PlayerSave)> {
                 time,
                 dim: 0,
                 other: None,
+                name: "Мой мир".into(),
             },
         ));
     }
-    let v3 = data.starts_with(b"KUBO3");
+    let v4 = data.starts_with(b"KUBO4");
+    let v3 = data.starts_with(b"KUBO3") || v4;
     if !data.starts_with(b"KUBO2") && !v3 {
         return Err("unknown save format".into());
     }
     let mut r = R { d: data, p: 5 };
+    let name = if v4 {
+        let n = r.u8()? as usize;
+        String::from_utf8_lossy(r.take(n)?).into_owned()
+    } else {
+        "Мой мир".into()
+    };
     let seed = r.u64()?;
     let time = r.f32()?;
     let pos = r.vec3()?;
@@ -302,7 +337,7 @@ pub fn load(data: &[u8]) -> Res<(World, PlayerSave)> {
     let other = if v3 && r.u8()? == 1 { Some(read_world(&mut r, seed, 1 - dim)?) } else { None };
     Ok((
         world,
-        PlayerSave { pos, yaw, pitch, health, hunger, spawn, mode, difficulty, selected, inventory, time, dim, other },
+        PlayerSave { pos, yaw, pitch, health, hunger, spawn, mode, difficulty, selected, inventory, time, dim, other, name },
     ))
 }
 
@@ -374,6 +409,7 @@ mod tests {
             time: 0.4,
             dim: 1,
             other: Some(World::new_dim(99, 0)),
+            name: "Тестовый мир".into(),
         };
         let bytes = save(&world, &p, p.other.as_ref());
         let (w2, p2) = load(&bytes).unwrap();
@@ -388,6 +424,8 @@ mod tests {
         }
         assert_eq!(w2.edits[&(3, 70, 3)], Block::Chest as u8);
         assert_eq!(p2.dim, 1);
+        assert_eq!(p2.name, "Тестовый мир");
+        assert_eq!(peek(&bytes), Some(("Тестовый мир".to_string(), GameMode::Hardcore)));
         assert_eq!(w2.generator.dim, 1);
         assert_eq!(p2.other.as_ref().unwrap().generator.dim, 0);
     }

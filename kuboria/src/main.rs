@@ -122,6 +122,8 @@ struct Game {
     last_space: f64,
     help_timer: f32,
     lava_timer: f32,
+    last_w: f64,
+    sprint_latch: bool,
     fps_low_timer: f32,
     /// 0 = overworld, 1 = underworld
     dim: u8,
@@ -247,6 +249,8 @@ impl Game {
             last_space: 0.0,
             help_timer: 0.0,
             lava_timer: 0.0,
+            last_w: 0.0,
+            sprint_latch: false,
             fps_low_timer: 0.0,
             dim: ps.dim,
             other_world: other,
@@ -607,7 +611,22 @@ impl Game {
             input.sneak = is_key_down(KeyCode::LeftShift)
                 || self.touch.descend
                 || (self.touch.sneak_toggle && !self.player.flying);
-            input.sprint = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::R);
+            // running: Ctrl/R, double tap W, or double tap the forward arrow on a phone
+            if is_key_pressed(KeyCode::W) {
+                let now = get_time();
+                if now - self.last_w < 0.3 {
+                    self.sprint_latch = true;
+                }
+                self.last_w = now;
+            }
+            if !is_key_down(KeyCode::W) {
+                self.sprint_latch = false;
+            }
+            input.sprint = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::R) || self.sprint_latch || self.touch.sprint;
+            // too hungry to run (like 3 food icons or less)
+            if !self.mode.creative() && self.player.hunger <= 6.0 {
+                input.sprint = false;
+            }
 
             // flying: creative only (F, double space, double tap on jump)
             let mut toggle_fly = is_key_pressed(KeyCode::F) || self.touch.double_jump;
@@ -1449,14 +1468,14 @@ impl Game {
             self.help_timer -= dt;
             let lines: &[&str] = if self.touch.active {
                 &[
-                    "Стрелки - ходьба, кружок - присесть",
+                    "Стрелки - ходьба, 2 раза вперёд - бег, кружок - присесть",
                     "Веди пальцем - обзор, нажми - ударить/поставить",
                     "Держи палец на блоке - сломать",
                     "Кнопка ... - инвентарь и крафт",
                 ]
             } else {
                 &[
-                    "WASD - ходьба, Пробел - прыжок, Shift - присесть, Ctrl - бег",
+                    "WASD - ходьба, 2 раза W или Ctrl - бег, Пробел - прыжок, Shift - присесть",
                     "ЛКМ - ударить/ломать, ПКМ - поставить/использовать/есть",
                     "E - инвентарь, Q - выбросить, Esc - меню",
                     "В творческом: двойной пробел - полёт",

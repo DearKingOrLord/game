@@ -55,7 +55,9 @@ fn pad_rect(p: Pad) -> Rect {
 }
 
 fn pad_at(p: Vec2) -> Option<Pad> {
-    [Pad::Up, Pad::Down, Pad::Left, Pad::Right, Pad::Center].into_iter().find(|&b| pad_rect(b).contains(p))
+    [Pad::Up, Pad::Down, Pad::Left, Pad::Right, Pad::Center]
+        .into_iter()
+        .find(|&b| pad_rect(b).contains(p))
 }
 
 fn in_pad_area(p: Vec2) -> bool {
@@ -78,7 +80,13 @@ pub fn pause_rect() -> Rect {
 enum Role {
     Pad,
     Jump,
-    Look { start: Vec2, last: Vec2, t0: f64, dragged: bool, holding: bool },
+    Look {
+        start: Vec2,
+        last: Vec2,
+        t0: f64,
+        dragged: bool,
+        holding: bool,
+    },
     Ignore,
 }
 
@@ -89,6 +97,9 @@ pub struct TouchControls {
     roles: Vec<(u64, Role)>,
     pub sneak_toggle: bool,
     last_jump_tap: f64,
+    last_up_tap: f64,
+    /// running: double tap on the forward arrow and keep holding it
+    pub sprint: bool,
     // results for this frame
     pub look_delta: Vec2,
     pub tap: Option<Vec2>,
@@ -104,6 +115,49 @@ pub struct TouchControls {
 }
 
 impl TouchControls {
+    /// A finger touched the screen: decide what it controls.
+    fn begin(&mut self, id: u64, p: Vec2, now: f64, flying: bool) {
+        let (hx, hy, slot) = hotbar_layout();
+        let role = if p.y >= hy && p.y <= hy + slot && p.x >= hx && p.x < hx + slot * 9.0 {
+            self.tapped_slot = Some(((p.x - hx) / slot) as usize);
+            Role::Ignore
+        } else if more_button_rect().contains(p) {
+            self.inventory = true;
+            Role::Ignore
+        } else if pause_rect().contains(p) {
+            self.pause = true;
+            Role::Ignore
+        } else if jump_rect().contains(p) {
+            if now - self.last_jump_tap < 0.35 {
+                self.double_jump = true;
+            }
+            self.last_jump_tap = now;
+            Role::Jump
+        } else if in_pad_area(p) {
+            match pad_at(p) {
+                Some(Pad::Center) if !flying => self.sneak_toggle = !self.sneak_toggle,
+                Some(Pad::Up) => {
+                    if now - self.last_up_tap < 0.4 {
+                        self.sprint = true;
+                    }
+                    self.last_up_tap = now;
+                }
+                _ => {}
+            }
+            Role::Pad
+        } else {
+            Role::Look {
+                start: p,
+                last: p,
+                t0: now,
+                dragged: false,
+                holding: false,
+            }
+        };
+        self.roles.retain(|(i, _)| *i != id);
+        self.roles.push((id, role));
+    }
+
     pub fn update(&mut self, playing: bool, flying: bool) {
         self.look_delta = Vec2::ZERO;
         self.tap = None;
@@ -125,40 +179,20 @@ impl TouchControls {
             return;
         }
         let now = get_time();
-        let (hx, hy, slot) = hotbar_layout();
         for t in &list {
             let p = t.position / ui::dpi();
             match t.phase {
-                TouchPhase::Started => {
-                    let role = if p.y >= hy && p.y <= hy + slot && p.x >= hx && p.x < hx + slot * 9.0 {
-                        self.tapped_slot = Some(((p.x - hx) / slot) as usize);
-                        Role::Ignore
-                    } else if more_button_rect().contains(p) {
-                        self.inventory = true;
-                        Role::Ignore
-                    } else if pause_rect().contains(p) {
-                        self.pause = true;
-                        Role::Ignore
-                    } else if jump_rect().contains(p) {
-                        if now - self.last_jump_tap < 0.35 {
-                            self.double_jump = true;
-                        }
-                        self.last_jump_tap = now;
-                        Role::Jump
-                    } else if in_pad_area(p) {
-                        if pad_at(p) == Some(Pad::Center) && !flying {
-                            self.sneak_toggle = !self.sneak_toggle;
-                        }
-                        Role::Pad
-                    } else {
-                        Role::Look { start: p, last: p, t0: now, dragged: false, holding: false }
-                    };
-                    self.roles.retain(|(id, _)| *id != t.id);
-                    self.roles.push((t.id, role));
-                }
+                TouchPhase::Started => self.begin(t.id, p, now, flying),
                 TouchPhase::Moved | TouchPhase::Stationary => {
                     if let Some((_, role)) = self.roles.iter_mut().find(|(id, _)| *id == t.id) {
-                        if let Role::Look { start, last, t0, dragged, holding } = role {
+                        if let Role::Look {
+                            start,
+                            last,
+                            t0,
+                            dragged,
+                            holding,
+                        } = role
+                        {
                             if !*holding && !*dragged && p.distance(*start) > 12.0 {
                                 *dragged = true;
                             }
@@ -173,8 +207,19 @@ impl TouchControls {
                     }
                 }
                 TouchPhase::Ended | TouchPhase::Cancelled => {
+                    // a quick tap can begin and end within one frame: we then only see the end
+                    if t.phase == TouchPhase::Ended && !self.roles.iter().any(|(id, _)| *id == t.id) {
+                        self.begin(t.id, p, now, flying);
+                    }
                     if let Some(i) = self.roles.iter().position(|(id, _)| *id == t.id) {
-                        if let Role::Look { start, t0, dragged, holding, .. } = self.roles[i].1 {
+                        if let Role::Look {
+                            start,
+                            t0,
+                            dragged,
+                            holding,
+                            ..
+                        } = self.roles[i].1
+                        {
                             if !dragged && !holding && now - t0 < 0.3 && t.phase == TouchPhase::Ended {
                                 self.tap = Some(start);
                             }
@@ -188,7 +233,9 @@ impl TouchControls {
         let alive: Vec<u64> = list.iter().map(|t| t.id).collect();
         self.roles.retain(|(id, _)| alive.contains(id));
         for t in &list {
-            let Some((_, role)) = self.roles.iter().find(|(id, _)| *id == t.id) else { continue };
+            let Some((_, role)) = self.roles.iter().find(|(id, _)| *id == t.id) else {
+                continue;
+            };
             match role {
                 Role::Pad => match pad_at(t.position / ui::dpi()) {
                     Some(Pad::Up) => self.forward = 1.0,
@@ -199,23 +246,49 @@ impl TouchControls {
                     _ => {}
                 },
                 Role::Jump => self.jump = true,
-                Role::Look { holding: true, last, .. } => self.hold = Some(*last),
+                Role::Look {
+                    holding: true, last, ..
+                } => self.hold = Some(*last),
                 _ => {}
             }
+        }
+        // running stops as soon as the forward arrow is let go
+        if self.forward <= 0.0 {
+            self.sprint = false;
         }
     }
 
     pub fn draw(&self, flying: bool, break_progress: Option<(Vec2, f32)>) {
         let u = ui_scale();
-        let held_pad: Vec<Pad> = touches().iter().filter_map(|t| pad_at(t.position / ui::dpi())).collect();
+        let held_pad: Vec<Pad> = touches()
+            .iter()
+            .filter_map(|t| pad_at(t.position / ui::dpi()))
+            .collect();
         for p in [Pad::Up, Pad::Down, Pad::Left, Pad::Right, Pad::Center] {
             let r = pad_rect(p);
             let on = held_pad.contains(&p) || (p == Pad::Center && self.sneak_toggle && !flying);
-            draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.1, 0.1, 0.1, if on { 0.55 } else { 0.3 }));
-            draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, Color::new(1.0, 1.0, 1.0, if on { 0.9 } else { 0.5 }));
+            draw_rectangle(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                Color::new(0.1, 0.1, 0.1, if on { 0.55 } else { 0.3 }),
+            );
+            draw_rectangle_lines(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                2.0,
+                Color::new(1.0, 1.0, 1.0, if on { 0.9 } else { 0.5 }),
+            );
             let c = vec2(r.x + r.w / 2.0, r.y + r.h / 2.0);
             let a = r.w * 0.22;
-            let col = Color::new(1.0, 1.0, 1.0, 0.85);
+            let col = if p == Pad::Up && self.sprint {
+                Color::new(1.0, 0.85, 0.3, 1.0)
+            } else {
+                Color::new(1.0, 1.0, 1.0, 0.85)
+            };
             match p {
                 Pad::Up => draw_triangle(c + vec2(0.0, -a), c + vec2(-a, a * 0.7), c + vec2(a, a * 0.7), col),
                 Pad::Down => draw_triangle(c + vec2(0.0, a), c + vec2(-a, -a * 0.7), c + vec2(a, -a * 0.7), col),
@@ -236,11 +309,22 @@ impl TouchControls {
         // jump
         let r = jump_rect();
         let on = self.jump;
-        draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.1, 0.1, 0.1, if on { 0.55 } else { 0.3 }));
+        draw_rectangle(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            Color::new(0.1, 0.1, 0.1, if on { 0.55 } else { 0.3 }),
+        );
         draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, Color::new(1.0, 1.0, 1.0, 0.6));
         let c = vec2(r.x + r.w / 2.0, r.y + r.h / 2.0);
         let a = r.w * 0.2;
-        draw_triangle(c + vec2(0.0, -a * 1.2), c + vec2(-a, a * 0.3), c + vec2(a, a * 0.3), WHITE);
+        draw_triangle(
+            c + vec2(0.0, -a * 1.2),
+            c + vec2(-a, a * 0.3),
+            c + vec2(a, a * 0.3),
+            WHITE,
+        );
         draw_rectangle(c.x - a * 0.35, c.y + a * 0.3, a * 0.7, a * 0.7, WHITE);
         if flying {
             let m = text::measure("полёт", (12.0 * u) as u16);

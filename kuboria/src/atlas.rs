@@ -68,6 +68,438 @@ impl Atlas {
         });
     }
 
+    /// Paint a tile from 16 rows of ASCII art. '.' is transparent; other chars come from the palette.
+    fn sprite(&mut self, tile: u16, rows: &[&str], pal: &[(char, u32)]) {
+        for y in 0..TILE {
+            for x in 0..TILE {
+                self.put(tile, x, y, [0.0; 3], 0.0);
+            }
+        }
+        for (y, row) in rows.iter().enumerate().take(TILE) {
+            for (x, ch) in row.chars().enumerate().take(TILE) {
+                if let Some(&(_, c)) = pal.iter().find(|(k, _)| *k == ch) {
+                    let n = hash3(tile as u64 * 31 + 7, x as i32, y as i32, 5);
+                    self.put(tile, x, y, scale(rgb(c), 0.94 + n * 0.12), 1.0);
+                }
+            }
+        }
+    }
+
+    fn paint_extra(&mut self) {
+        let planks = rgb(0xb4874f);
+        let plank = |x: usize, y: usize, r: f32| {
+            let board = y / 4;
+            let seam = y % 4 == 3 || (x + board * 5) % 16 == 0;
+            scale(planks, if seam { 0.6 } else { 0.85 + r * 0.15 })
+        };
+        let cobble = |x: usize, y: usize, r: f32| {
+            let cx = (x + if (y / 5) % 2 == 0 { 0 } else { 3 }) % 6;
+            let mortar = cx == 0 || y % 5 == 0;
+            scale(rgb(0x8b8b8b), if mortar { 0.45 + r * 0.1 } else { 0.8 + r * 0.35 })
+        };
+        // crafting table
+        self.paint(TABLE_TOP, |x, y, r| {
+            let edge = x == 0 || y == 0 || x == 15 || y == 15;
+            let grid = (x == 5 || x == 10 || y == 5 || y == 10) && !edge;
+            if edge {
+                (scale(rgb(0x6b4a2b), 0.9 + r * 0.1), 1.0)
+            } else if grid {
+                (scale(rgb(0x5a3d22), 1.0), 1.0)
+            } else {
+                (scale(rgb(0xc19a62), 0.9 + r * 0.12), 1.0)
+            }
+        });
+        self.paint(TABLE_SIDE, |x, y, r| {
+            if y < 3 {
+                (scale(rgb(0x6b4a2b), 0.9 + r * 0.1), 1.0)
+            } else if (y == 6 || y == 7) && (3..13).contains(&x) {
+                (rgb(0x9a9a9a), 1.0) // saw blade
+            } else if y == 8 && (3..13).contains(&x) && x % 2 == 0 {
+                (rgb(0x6a6a6a), 1.0)
+            } else {
+                (plank(x, y, r), 1.0)
+            }
+        });
+        self.paint(TABLE_FRONT, |x, y, r| {
+            if y < 3 {
+                (scale(rgb(0x6b4a2b), 0.9 + r * 0.1), 1.0)
+            } else if (x == 4 && (5..13).contains(&y)) || (y == 5 && (3..7).contains(&x)) {
+                (rgb(0x8a8a8a), 1.0) // hammer
+            } else if x == 11 && (4..14).contains(&y) {
+                (rgb(0x5a3d22), 1.0) // handle
+            } else if (y == 4 || y == 5) && (9..14).contains(&x) {
+                (rgb(0xa0a0a0), 1.0)
+            } else {
+                (plank(x, y, r), 1.0)
+            }
+        });
+        // furnace
+        self.paint(FURNACE_SIDE, |x, y, r| (cobble(x, y, r), 1.0));
+        self.paint(FURNACE_TOP, |_, _, r| (scale(rgb(0x7e7e80), 0.85 + r * 0.2), 1.0));
+        self.paint(FURNACE_FRONT, |x, y, r| {
+            let opening = (4..12).contains(&x) && (8..13).contains(&y);
+            let grate = (4..12).contains(&x) && y == 3;
+            if opening {
+                let ember = y == 12 && r > 0.5;
+                (if ember { rgb(0xe06a20) } else { rgb(0x151212) }, 1.0)
+            } else if grate {
+                (rgb(0x3a3a3a), 1.0)
+            } else {
+                (scale(rgb(0x8f8f8f), 0.8 + r * 0.25), 1.0)
+            }
+        });
+        // chest
+        let chest = |x: usize, y: usize, r: f32| {
+            let edge = x == 0 || x == 15 || y == 0 || y == 15;
+            if edge {
+                scale(rgb(0x4a3018), 1.0)
+            } else {
+                scale(rgb(0xa8743a), 0.85 + r * 0.15 - if (x + y * 3) % 7 == 0 { 0.08 } else { 0.0 })
+            }
+        };
+        self.paint(CHEST_SIDE, |x, y, r| {
+            if y == 5 { (rgb(0x4a3018), 1.0) } else { (chest(x, y, r), 1.0) }
+        });
+        self.paint(CHEST_TOP, |x, y, r| (chest(x, y, r), 1.0));
+        self.paint(CHEST_FRONT, |x, y, r| {
+            if (7..9).contains(&x) && (4..8).contains(&y) {
+                (rgb(0xd9d0b8), 1.0) // latch
+            } else if y == 5 {
+                (rgb(0x4a3018), 1.0)
+            } else {
+                (chest(x, y, r), 1.0)
+            }
+        });
+        // altar
+        self.paint(ALTAR_SIDE, |x, y, r| {
+            let rune = (x == 3 || x == 12) && (3..13).contains(&y) || (y == 3 || y == 12) && (3..13).contains(&x);
+            let glyph = (x as i32 - 7).abs() + (y as i32 - 8).abs() == 3;
+            if rune {
+                (scale(rgb(0xe8c040), 0.85 + r * 0.2), 1.0)
+            } else if glyph {
+                (rgb(0x55e6e0), 1.0)
+            } else {
+                (mix(rgb(0x140c20), rgb(0x3b2a5a), r * r), 1.0)
+            }
+        });
+        self.paint(ALTAR_TOP, |x, y, r| {
+            let d = ((x as f32 - 7.5).powi(2) + (y as f32 - 7.5).powi(2)).sqrt();
+            if d < 3.0 {
+                (scale(rgb(0x7ff5ef), 0.85 + r * 0.2), 1.0)
+            } else if d < 4.2 {
+                (rgb(0xe8c040), 1.0)
+            } else {
+                (mix(rgb(0x140c20), rgb(0x3b2a5a), r * r), 1.0)
+            }
+        });
+        self.paint(MOB_SKIN, |_, _, r| ([0.86 + r * 0.14; 3], 1.0));
+
+        // ---- items ----
+        let stick_pal: &[(char, u32)] = &[('s', 0x8a6436), ('t', 0x5e4426)];
+        self.sprite(STICK, &[
+            "................",
+            "................",
+            "............st..",
+            "...........st...",
+            "..........st....",
+            ".........st.....",
+            "........st......",
+            ".......st.......",
+            "......st........",
+            ".....st.........",
+            "....st..........",
+            "...st...........",
+            "..st............",
+            "................",
+            "................",
+            "................",
+        ], stick_pal);
+        let lump = |a: &mut Atlas, t: u16, c: u32, hi: u32| {
+            a.paint(t, |x, y, r| {
+                let dx = x as f32 - 7.5;
+                let dy = y as f32 - 8.0;
+                let wobble = hash3(t as u64, (x / 3) as i32, (y / 3) as i32, 0) * 1.5;
+                let d = (dx * dx * 1.1 + dy * dy).sqrt();
+                if d < 5.5 + wobble {
+                    let lit = if dx + dy < -3.0 { rgb(hi) } else { scale(rgb(c), 0.8 + r * 0.3) };
+                    (lit, 1.0)
+                } else {
+                    ([0.0; 3], 0.0)
+                }
+            });
+        };
+        lump(self, COAL_ITEM, 0x262626, 0x5a5a5a);
+        let ingot = [
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            ".....hhhhhhh....",
+            "....hHHHHHHhd...",
+            "...hHHHHHHhdd...",
+            "..hhhhhhhhddd...",
+            "..mmmmmmmmdd....",
+            "..mmmmmmmmd.....",
+            "..ddddddddd.....",
+            "................",
+            "................",
+            "................",
+            "................",
+        ];
+        self.sprite(IRON_INGOT, &ingot, &[('h', 0xd8d8d8), ('H', 0xffffff), ('m', 0xbdbdbd), ('d', 0x7c7c7c)]);
+        self.sprite(GOLD_INGOT, &ingot, &[('h', 0xf2cf3a), ('H', 0xfff3a0), ('m', 0xdcb22a), ('d', 0x9c7410)]);
+        self.sprite(GEM, &[
+            "................",
+            "................",
+            "................",
+            ".....dhhhhd.....",
+            "....dhHHHHhd....",
+            "...dhHHhhhhhd...",
+            "..dhhhhhhhhhhd..",
+            "...dhhhhhhhhd...",
+            "....dhhhhhhd....",
+            ".....dhhhhd.....",
+            "......dhhd......",
+            ".......dd.......",
+            "................",
+            "................",
+            "................",
+            "................",
+        ], &[('h', 0x3fd6cf), ('H', 0xb4fffa), ('d', 0x167a74)]);
+        let meat = [
+            "................",
+            "................",
+            "................",
+            ".......oooo.....",
+            ".....ooMMMMoo...",
+            "....oMMMmmMMMo..",
+            "...oMMmmMMMMMo..",
+            "...oMMMMMMMMfo..",
+            "...oMMMMMMMffo..",
+            "....oMMMMMffo...",
+            ".....ooMMffo....",
+            ".......oooo.....",
+            "................",
+            "................",
+            "................",
+            "................",
+        ];
+        self.sprite(RAW_MEAT, &meat, &[('o', 0x7a1e1e), ('M', 0xd9555a), ('m', 0xf0a0a0), ('f', 0xf3e0d8)]);
+        self.sprite(COOKED_MEAT, &meat, &[('o', 0x3f220f), ('M', 0x8c5226), ('m', 0xb87a40), ('f', 0xd8b080)]);
+        self.sprite(ROTTEN, &meat, &[('o', 0x3a3a1a), ('M', 0x7f7a3a), ('m', 0x9aa050), ('f', 0x5e6a2a)]);
+        self.sprite(APPLE, &[
+            "................",
+            "........l.......",
+            ".......sll......",
+            ".......s........",
+            "....rrr.rrr.....",
+            "...rRRRrRRRr....",
+            "..rRWRRRRRRRr...",
+            "..rRWRRRRRRRr...",
+            "..rRRRRRRRRRr...",
+            "..rRRRRRRRRRr...",
+            "...rRRRRRRRr....",
+            "...rRRRRRRRr....",
+            "....rrRRRrr.....",
+            "......rrr.......",
+            "................",
+            "................",
+        ], &[('r', 0x7a0d0d), ('R', 0xd8262a), ('W', 0xff9a9a), ('s', 0x5e4426), ('l', 0x4d9a33)]);
+        self.paint(SLIMEBALL, |x, y, r| {
+            let d = ((x as f32 - 7.5).powi(2) + (y as f32 - 8.0).powi(2)).sqrt();
+            if d < 5.0 {
+                let hi = x < 7 && y < 7 && d > 2.0;
+                (if hi { rgb(0xc8ffb0) } else { scale(rgb(0x5fd04a), 0.85 + r * 0.2) }, 1.0)
+            } else {
+                ([0.0; 3], 0.0)
+            }
+        });
+        self.sprite(SILK, &[
+            "................",
+            "................",
+            "..w.............",
+            "...w.......ww...",
+            "....w.....w..w..",
+            ".....w...w....w.",
+            "......w.w.....w.",
+            ".......w.....w..",
+            "......w.w...w...",
+            ".....w...w.w....",
+            "....w.....w.....",
+            "...w.....w.w....",
+            "..w.....w...w...",
+            "........w....w..",
+            ".........ww.....",
+            "................",
+        ], &[('w', 0xf2f2f2)]);
+        self.paint(GUARDIAN_CORE, |x, y, r| {
+            let d = ((x as f32 - 7.5).powi(2) + (y as f32 - 7.5).powi(2)).sqrt();
+            if d < 3.2 {
+                (scale(rgb(0x9ffff6), 0.9 + r * 0.1), 1.0)
+            } else if d < 5.0 {
+                (scale(rgb(0x2fbab3), 0.85 + r * 0.2), 1.0)
+            } else if d < 7.0 && (x + y) % 3 != 0 {
+                (scale(rgb(0x6a6a70), 0.8 + r * 0.3), 1.0)
+            } else {
+                ([0.0; 3], 0.0)
+            }
+        });
+        // tools: kind order = pickaxe, axe, shovel, sword; tier order = wood, stone, iron, crystal
+        let tools: [[&str; 16]; 4] = [
+            [
+                "................",
+                "...dhhhhhhd.....",
+                "..dhHHHHHHhd....",
+                ".dh....ss..hd...",
+                ".d....ss....hd..",
+                "......ss.....d..",
+                ".....ss.........",
+                "....ss..........",
+                "...ss...........",
+                "..ss............",
+                ".ss.............",
+                "ss..............",
+                "................",
+                "................",
+                "................",
+                "................",
+            ],
+            [
+                "................",
+                "......hhh.......",
+                ".....hHHHh......",
+                "....hHHHHhss....",
+                "....hHHHHss.....",
+                ".....hHHss......",
+                "......dss.......",
+                ".....ss.........",
+                "....ss..........",
+                "...ss...........",
+                "..ss............",
+                ".ss.............",
+                "................",
+                "................",
+                "................",
+                "................",
+            ],
+            [
+                "...........dhh..",
+                "..........dHHhh.",
+                ".........dHHHHh.",
+                "..........dHHh..",
+                ".........ss.d...",
+                "........ss......",
+                ".......ss.......",
+                "......ss........",
+                ".....ss.........",
+                "....ss..........",
+                "...ss...........",
+                "..ss............",
+                ".ss.............",
+                "................",
+                "................",
+                "................",
+            ],
+            [
+                "..............dh",
+                ".............dHh",
+                "............dHh.",
+                "...........dHh..",
+                "..........dHh...",
+                ".........dHh....",
+                "........dHh.....",
+                "...g...dHh......",
+                "...gg.dHh.......",
+                "....ggHh........",
+                ".....sgg........",
+                "....ss.gg.......",
+                "...ss...g.......",
+                "..ss............",
+                ".pp.............",
+                ".pp.............",
+            ],
+        ];
+        let tiers = [
+            (0x9c7a48u32, 0xc49a5cu32, 0x5e4426u32),
+            (0x8a8a8a, 0xb4b4b4, 0x4e4e4e),
+            (0xd8d8d8, 0xffffff, 0x8c8c8c),
+            (0x3fd6cf, 0xa8fff8, 0x167a74),
+        ];
+        for (k, rows) in tools.iter().enumerate() {
+            for (t, &(h, hi, d)) in tiers.iter().enumerate() {
+                let pal = [('h', h), ('H', hi), ('d', d), ('s', 0x7a5530), ('g', 0x4a3a2a), ('p', h)];
+                self.sprite(TOOLS + (k * 4 + t) as u16, rows, &pal);
+            }
+        }
+
+        // ---- HUD icons ----
+        let heart = [
+            "................",
+            "................",
+            "...ooo....ooo...",
+            "..oRRRo..oRRRo..",
+            ".oRWRRRooRRRRRo.",
+            ".oRWRRRRRRRRRRo.",
+            ".oRRRRRRRRRRRRo.",
+            ".oRRRRRRRRRRRRo.",
+            "..oRRRRRRRRRRo..",
+            "...oRRRRRRRRo...",
+            "....oRRRRRRo....",
+            ".....oRRRRo.....",
+            "......oRRo......",
+            ".......oo.......",
+            "................",
+            "................",
+        ];
+        self.sprite(HEART_FULL, &heart, &[('o', 0x2a0505), ('R', 0xd8202c), ('W', 0xffb0b0)]);
+        self.sprite(HEART_EMPTY, &heart, &[('o', 0x111111), ('R', 0x3a3434), ('W', 0x4a4444)]);
+        let half: Vec<String> = heart
+            .iter()
+            .map(|row| row.chars().enumerate().map(|(i, c)| if i >= 8 && (c == 'R' || c == 'W') { 'E' } else { c }).collect())
+            .collect();
+        let half_refs: Vec<&str> = half.iter().map(|s| s.as_str()).collect();
+        self.sprite(HEART_HALF, &half_refs, &[('o', 0x2a0505), ('R', 0xd8202c), ('W', 0xffb0b0), ('E', 0x3a3434)]);
+        let food = [
+            "................",
+            "................",
+            "......ooooo.....",
+            "....ooMMMMMoo...",
+            "...oMMmMMMMMMo..",
+            "..oMMmMMMMMMMMo.",
+            "..oMMMMMMMMMMMo.",
+            "..oMMMMMMMMMMMo.",
+            "...oMMMMMMMMMo..",
+            "....ooMMMMMoo...",
+            "......oooooBB...",
+            "...........BBB..",
+            "............BBB.",
+            ".............BB.",
+            "................",
+            "................",
+        ];
+        self.sprite(FOOD_FULL, &food, &[('o', 0x3f1d0a), ('M', 0xc0603a), ('m', 0xe8a070), ('B', 0xeeeadd)]);
+        self.sprite(FOOD_EMPTY, &food, &[('o', 0x111111), ('M', 0x3a3434), ('m', 0x4a4444), ('B', 0x555050)]);
+        let fhalf: Vec<String> = food
+            .iter()
+            .map(|row| row.chars().enumerate().map(|(i, c)| if i < 8 && (c == 'M' || c == 'm') { 'E' } else { c }).collect())
+            .collect();
+        let fhalf_refs: Vec<&str> = fhalf.iter().map(|s| s.as_str()).collect();
+        self.sprite(FOOD_HALF, &fhalf_refs, &[('o', 0x3f1d0a), ('M', 0xc0603a), ('m', 0xe8a070), ('B', 0xeeeadd), ('E', 0x3a3434)]);
+        self.paint(BUBBLE, |x, y, _| {
+            let d = ((x as f32 - 7.5).powi(2) + (y as f32 - 7.5).powi(2)).sqrt();
+            if (4.5..6.0).contains(&d) {
+                (rgb(0xcfe8ff), 1.0)
+            } else if d < 4.5 && x < 7 && y < 7 && d > 2.5 {
+                (rgb(0xffffff), 1.0)
+            } else if d < 4.5 {
+                (rgb(0x4a7fd8), 0.45)
+            } else {
+                ([0.0; 3], 0.0)
+            }
+        });
+    }
+
     pub fn generate() -> Atlas {
         let mut a = Atlas { pixels: vec![0; ATLAS * ATLAS * 4] };
         let grass = rgb(0x5fa83a);
@@ -251,6 +683,7 @@ impl Atlas {
                 }
             });
         }
+        a.paint_extra();
         a
     }
 }

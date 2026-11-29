@@ -1,8 +1,10 @@
 //! Chunked voxel world, terrain generation and saving.
 
 use crate::blocks::Block;
+use crate::items::{smelt_result, Slot, Stack};
 use crate::noise::{hash3, Perlin};
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::io::Write;
 
 pub const CS: i32 = 16; // chunk size (x, z)
@@ -287,6 +289,74 @@ pub struct World {
     /// Player modifications, re-applied when chunks are regenerated.
     pub edits: HashMap<(i32, i32, i32), u8>,
     pub edits_by_chunk: HashMap<(i32, i32), HashSet<(i32, i32, i32)>>,
+    /// Chests and furnaces.
+    pub block_entities: HashMap<(i32, i32, i32), BlockEntity>,
+}
+
+#[derive(Clone)]
+pub enum BlockEntity {
+    Chest(Vec<Slot>),
+    Furnace(Furnace),
+}
+
+pub const SMELT_TIME: f32 = 5.0;
+
+#[derive(Clone, Default)]
+pub struct Furnace {
+    pub input: Slot,
+    pub fuel: Slot,
+    pub output: Slot,
+    pub burn: f32,
+    pub burn_max: f32,
+    pub progress: f32,
+}
+
+impl Furnace {
+    fn can_smelt(&self) -> bool {
+        let Some(inp) = self.input else { return false };
+        let Some(res) = smelt_result(inp.item) else { return false };
+        match self.output {
+            None => true,
+            Some(o) => o.item == res && o.count < o.item.max_stack(),
+        }
+    }
+
+    pub fn tick(&mut self, dt: f32) {
+        let can = self.can_smelt();
+        if self.burn <= 0.0 && can {
+            if let Some(f) = self.fuel {
+                let bt = f.item.burn_time();
+                if bt > 0.0 {
+                    self.burn = bt;
+                    self.burn_max = bt;
+                    let mut f = f;
+                    f.count -= 1;
+                    self.fuel = if f.count == 0 { None } else { Some(f) };
+                }
+            }
+        }
+        if self.burn > 0.0 {
+            self.burn -= dt;
+            if can {
+                self.progress += dt;
+                if self.progress >= SMELT_TIME {
+                    self.progress = 0.0;
+                    let mut inp = self.input.unwrap();
+                    let res = smelt_result(inp.item).unwrap();
+                    inp.count -= 1;
+                    self.input = if inp.count == 0 { None } else { Some(inp) };
+                    match &mut self.output {
+                        Some(o) => o.count += 1,
+                        None => self.output = Some(Stack::one(res)),
+                    }
+                }
+            } else {
+                self.progress = 0.0;
+            }
+        } else {
+            self.progress = (self.progress - dt * 2.0).max(0.0);
+        }
+    }
 }
 
 pub fn chunk_of(x: i32, z: i32) -> (i32, i32) {
@@ -301,6 +371,7 @@ impl World {
             seed,
             edits: HashMap::new(),
             edits_by_chunk: HashMap::new(),
+            block_entities: HashMap::new(),
         }
     }
 
@@ -396,12 +467,14 @@ impl World {
         }
     }
 
+    #[cfg(test)]
     pub fn to_bytes(&self, player: [f32; 5], time: f32) -> Vec<u8> {
         let mut f = Vec::with_capacity(64 + self.edits.len() * 11);
         self.write_save(&mut f, player, time).expect("writing to a Vec cannot fail");
         f
     }
 
+    #[cfg(test)]
     fn write_save(&self, f: &mut Vec<u8>, player: [f32; 5], time: f32) -> std::io::Result<()> {
         f.write_all(b"KUBO1")?;
         f.write_all(&self.seed.to_le_bytes())?;

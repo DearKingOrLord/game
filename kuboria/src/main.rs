@@ -2,25 +2,33 @@
 
 mod atlas;
 mod blocks;
+mod entity;
+mod items;
 mod mesher;
 mod noise;
 mod player;
 mod render;
+mod save;
 mod storage;
 mod text;
 mod touch;
+mod ui;
 mod world;
 
 use blocks::{tile, Block, Shape};
+use entity::{Entities, Event, MobKind, UpdateCtx};
+use items::{block_drops, break_info, craft, recipes, Inventory, Item, Recipe, Slot, Stack};
+use macroquad::miniquad::date;
 use macroquad::prelude::*;
 use player::{raycast, Input, Player};
 use render::{FrameParams, Renderer};
-use macroquad::miniquad::date;
-use touch::{Button, TouchControls};
-use world::{chunk_of, World, CH, CS, SEA, SECTIONS};
+use save::{Difficulty, GameMode, PlayerSave};
+use touch::TouchControls;
+use world::{chunk_of, BlockEntity, Furnace, World, CH, CS, SEA, SECTIONS, SMELT_TIME};
 
 const DAY_LENGTH: f32 = 600.0; // seconds for a full day/night cycle
-const REACH: f32 = 6.0;
+const REACH: f32 = 5.0;
+const ATTACK_REACH: f32 = 3.6;
 
 fn window_conf() -> Conf {
     Conf {
@@ -32,33 +40,75 @@ fn window_conf() -> Conf {
     }
 }
 
+type Pos = (i32, i32, i32);
+
 #[derive(PartialEq, Clone, Copy)]
 enum Screen {
+    Title,
+    NewWorld,
     Playing,
     Paused,
     Inventory,
+    Table(Pos),
+    Furnace(Pos),
+    Chest(Pos),
+    Dead,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SlotRef {
+    Inv(usize),
+    Craft(usize),
+    CraftOut,
+    Chest(usize),
+    FurnIn,
+    FurnFuel,
+    FurnOut,
+    Palette(Item),
+}
+
+struct Mining {
+    pos: Pos,
+    progress: f32,
+    total: f32,
 }
 
 struct Game {
     world: World,
+    entities: Entities,
     player: Player,
     renderer: Renderer,
     atlas_tex: Texture2D,
-    hotbar: [Block; 9],
+    recipes: Vec<Recipe>,
+    inv: Inventory,
     selected: usize,
+    mode: GameMode,
+    difficulty: Difficulty,
+    spawn: Vec3,
     screen: Screen,
+    has_save: bool,
+    new_mode: GameMode,
+    new_difficulty: Difficulty,
     time_of_day: f32,
     render_dist: i32,
     show_debug: bool,
-    show_help: f32,
-    mining: Option<((i32, i32, i32), f32)>,
+    mining: Option<Mining>,
     place_cooldown: f32,
+    attack_cooldown: f32,
+    eat_cooldown: f32,
+    regen_timer: f32,
+    drown_timer: f32,
     last_mouse: Vec2,
     message: Option<(String, f32)>,
-    spawn: Vec3,
     draw_calls: usize,
     touch: TouchControls,
     autosave_timer: f32,
+    view_proj: Mat4,
+    cursor: Slot,
+    craft_grid: [Slot; 9],
+    one_mode: bool,
+    last_space: f64,
+    help_timer: f32,
 }
 
 fn find_spawn(world: &World) -> Vec3 {
@@ -81,92 +131,145 @@ fn ctx() -> &'static mut dyn macroquad::miniquad::RenderingBackend {
     unsafe { get_internal_gl() }.quad_context
 }
 
+fn new_seed() -> u64 {
+    noise::hash64((date::now() * 1000.0) as u64 ^ 0x5EED)
+}
+
+fn block_color(b: Block) -> Color {
+    match b {
+        Block::Grass | Block::Leaves | Block::TallGrass | Block::Cactus => Color::new(0.35, 0.6, 0.25, 1.0),
+        Block::Dirt | Block::SnowGrass => Color::new(0.5, 0.35, 0.22, 1.0),
+        Block::Sand | Block::Sandstone => Color::new(0.85, 0.8, 0.55, 1.0),
+        Block::Log | Block::Planks | Block::CraftingTable | Block::Chest => Color::new(0.6, 0.45, 0.28, 1.0),
+        Block::Snow | Block::Ice | Block::Glass => Color::new(0.9, 0.95, 1.0, 1.0),
+        Block::Brick => Color::new(0.6, 0.3, 0.25, 1.0),
+        Block::Obsidian | Block::Altar => Color::new(0.15, 0.1, 0.25, 1.0),
+        _ => Color::new(0.5, 0.5, 0.52, 1.0),
+    }
+}
+
 impl Game {
-    fn new(new_world: bool) -> Game {
+    fn new() -> Game {
         let atlas = atlas::Atlas::generate();
         let size = atlas::ATLAS as u16;
         let renderer = Renderer::new(ctx(), &atlas.pixels, size);
         let atlas_tex = Texture2D::from_rgba8(size, size, &atlas.pixels);
         atlas_tex.set_filter(FilterMode::Nearest);
 
-        let loaded = if new_world { None } else { storage::load().and_then(|d| World::from_bytes(&d).ok()) };
-        let (world, player, time_of_day, msg) = match loaded {
-            Some((w, p, t)) => {
-                let mut pl = Player::new(vec3(p[0], p[1], p[2]));
-                pl.yaw = p[3];
-                pl.pitch = p[4];
-                (w, pl, t, "Мир загружен".to_string())
-            }
+        let loaded = storage::load().and_then(|d| save::load(&d).ok());
+        let has_save = loaded.is_some();
+        let (world, ps) = match loaded {
+            Some(x) => x,
             None => {
-                let seed = noise::hash64((date::now() * 1000.0) as u64);
-                let w = World::new(seed);
+                let w = World::new(new_seed());
                 let spawn = find_spawn(&w);
-                (w, Player::new(spawn), 0.08, format!("Новый мир, сид {}", seed))
+                let ps = PlayerSave {
+                    pos: spawn,
+                    yaw: 0.0,
+                    pitch: -0.15,
+                    health: 20.0,
+                    hunger: 20.0,
+                    spawn,
+                    mode: GameMode::Survival,
+                    difficulty: Difficulty::Normal,
+                    selected: 0,
+                    inventory: Inventory::new(),
+                    time: 0.1,
+                };
+                (w, ps)
             }
         };
-        let spawn = find_spawn(&world);
+        let mut player = Player::new(ps.pos);
+        player.yaw = ps.yaw;
+        player.pitch = ps.pitch;
+        player.health = ps.health;
+        player.hunger = ps.hunger;
+        let seed = world.seed;
         let mut g = Game {
             world,
+            entities: Entities::new(seed),
             player,
             renderer,
             atlas_tex,
-            hotbar: [
-                Block::Grass,
-                Block::Dirt,
-                Block::Cobble,
-                Block::Planks,
-                Block::Log,
-                Block::Glass,
-                Block::Brick,
-                Block::StoneBrick,
-                Block::Sand,
-            ],
-            selected: 0,
-            screen: Screen::Playing,
-            time_of_day,
+            recipes: recipes(),
+            inv: ps.inventory,
+            selected: ps.selected as usize,
+            mode: ps.mode,
+            difficulty: ps.difficulty,
+            spawn: ps.spawn,
+            screen: Screen::Title,
+            has_save,
+            new_mode: GameMode::Survival,
+            new_difficulty: Difficulty::Normal,
+            time_of_day: ps.time,
             render_dist: if cfg!(target_arch = "wasm32") { 6 } else { 8 },
             show_debug: false,
-            show_help: 12.0,
             mining: None,
             place_cooldown: 0.0,
+            attack_cooldown: 0.0,
+            eat_cooldown: 0.0,
+            regen_timer: 0.0,
+            drown_timer: 0.0,
             last_mouse: Vec2::from(mouse_position()),
-            message: Some((msg, 4.0)),
-            spawn,
+            message: None,
             draw_calls: 0,
             touch: TouchControls::default(),
             autosave_timer: 0.0,
+            view_proj: Mat4::IDENTITY,
+            cursor: None,
+            craft_grid: [None; 9],
+            one_mode: false,
+            last_space: 0.0,
+            help_timer: 0.0,
         };
-        // generate the area around the player before the first frame
-        let (pcx, pcz) = chunk_of(g.player.pos.x.floor() as i32, g.player.pos.z.floor() as i32);
-        for dz in -2..=2 {
-            for dx in -2..=2 {
-                if !g.world.is_loaded(pcx + dx, pcz + dz) {
-                    g.world.load_chunk(pcx + dx, pcz + dz);
-                }
-            }
-        }
+        g.preload();
         g
     }
 
-    fn save(&mut self) {
-        let p = &self.player;
-        let data = self.world.to_bytes([p.pos.x, p.pos.y, p.pos.z, p.yaw, p.pitch], self.time_of_day);
-        self.autosave_timer = 0.0;
-        self.message = Some((
-            match storage::save(&data) {
-                Ok(()) => format!("Сохранено: {}", storage::location()),
-                Err(e) => format!("Не удалось сохранить: {}", e),
-            },
-            3.0,
-        ));
+    fn preload(&mut self) {
+        let (pcx, pcz) = chunk_of(self.player.pos.x.floor() as i32, self.player.pos.z.floor() as i32);
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                if !self.world.is_loaded(pcx + dx, pcz + dz) {
+                    self.world.load_chunk(pcx + dx, pcz + dz);
+                }
+            }
+        }
     }
 
-    /// Autosave without a message on screen.
-    fn save_quiet(&mut self) {
+    fn player_save(&self) -> PlayerSave {
         let p = &self.player;
-        let data = self.world.to_bytes([p.pos.x, p.pos.y, p.pos.z, p.yaw, p.pitch], self.time_of_day);
+        PlayerSave {
+            pos: p.pos,
+            yaw: p.yaw,
+            pitch: p.pitch,
+            health: p.health,
+            hunger: p.hunger,
+            spawn: self.spawn,
+            mode: self.mode,
+            difficulty: self.difficulty,
+            selected: self.selected as u8,
+            inventory: self.inv.clone(),
+            time: self.time_of_day,
+        }
+    }
+
+    fn save(&mut self, show: bool) {
+        if !self.has_save {
+            return;
+        }
+        let data = save::save(&self.world, &self.player_save());
         self.autosave_timer = 0.0;
-        let _ = storage::save(&data);
+        let r = storage::save(&data);
+        if show {
+            self.message = Some((
+                match r {
+                    Ok(()) => format!("Сохранено: {}", storage::location()),
+                    Err(e) => format!("Не удалось сохранить: {}", e),
+                },
+                3.0,
+            ));
+        }
     }
 
     fn set_grab(&mut self, grab: bool) {
@@ -176,6 +279,68 @@ impl Game {
         show_mouse(!grab);
         self.last_mouse = Vec2::from(mouse_position());
     }
+
+    fn msg(&mut self, s: impl Into<String>) {
+        self.message = Some((s.into(), 3.0));
+    }
+
+    fn new_world(&mut self, mode: GameMode, difficulty: Difficulty) {
+        let keys: Vec<(i32, i32)> = self.world.chunks.keys().copied().collect();
+        for (cx, cz) in keys {
+            self.renderer.remove_chunk(ctx(), cx, cz);
+        }
+        let seed = new_seed();
+        self.world = World::new(seed);
+        self.entities = Entities::new(seed);
+        self.spawn = find_spawn(&self.world);
+        self.player = Player::new(self.spawn);
+        self.player.pitch = -0.1;
+        self.inv = Inventory::new();
+        self.mode = mode;
+        self.difficulty = if mode == GameMode::Hardcore { Difficulty::Hard } else { difficulty };
+        self.time_of_day = 0.08;
+        self.selected = 0;
+        self.cursor = None;
+        self.craft_grid = [None; 9];
+        if mode.creative() {
+            for (i, b) in [
+                Block::Grass,
+                Block::Cobble,
+                Block::Planks,
+                Block::Log,
+                Block::Glass,
+                Block::Brick,
+                Block::StoneBrick,
+                Block::CraftingTable,
+                Block::Altar,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.inv.slots[i] = Some(Stack::new(Item::block(b), 64));
+            }
+        }
+        self.preload();
+        self.has_save = true;
+        self.help_timer = 15.0;
+        self.save(false);
+        self.msg(format!("Новый мир: {}", mode.name()));
+    }
+
+    fn respawn(&mut self) {
+        self.player = Player::new(self.spawn);
+        self.player.pitch = -0.1;
+        self.mining = None;
+        self.preload();
+        self.screen = Screen::Playing;
+        self.set_grab(true);
+    }
+
+    fn held(&self) -> Option<Item> {
+        self.inv.slots[self.selected].map(|s| s.item)
+    }
+
+    // ------------------------------------------------------------ world streaming
 
     /// Generate, mesh and unload chunks within a time budget.
     fn stream_chunks(&mut self) {
@@ -241,18 +406,51 @@ impl Game {
         }
     }
 
+    // ------------------------------------------------------------ input
+
+    fn screen_ray(&self, p: Vec2) -> Vec3 {
+        let inv = self.view_proj.inverse();
+        let ndc = vec2(p.x / screen_width() * 2.0 - 1.0, 1.0 - p.y / screen_height() * 2.0);
+        let a = inv * vec4(ndc.x, ndc.y, -1.0, 1.0);
+        let b = inv * vec4(ndc.x, ndc.y, 1.0, 1.0);
+        let a = a.truncate() / a.w;
+        let b = b.truncate() / b.w;
+        (b - a).normalize_or_zero()
+    }
+
+    fn open_screen(&mut self, s: Screen) {
+        self.screen = s;
+        self.mining = None;
+        self.set_grab(false);
+    }
+
+    fn close_screen(&mut self) {
+        // return crafting leftovers and the cursor stack to the inventory
+        let mut back: Vec<Stack> = self.craft_grid.iter_mut().filter_map(|s| s.take()).collect();
+        if let Some(c) = self.cursor.take() {
+            back.push(c);
+        }
+        for st in back {
+            let left = self.inv.add(st);
+            if left > 0 {
+                let p = self.player.eye();
+                self.entities.spawn_drop(p, Stack { count: left, ..st });
+            }
+        }
+        self.screen = Screen::Playing;
+        self.set_grab(true);
+    }
+
     fn handle_input(&mut self, dt: f32) {
-        self.touch.update(self.screen == Screen::Playing);
-        if self.touch.pressed(Button::Menu) {
+        let playing = self.screen == Screen::Playing;
+        self.touch.update(playing, self.player.flying);
+
+        if self.touch.pause && playing {
             self.screen = Screen::Paused;
-            self.save_quiet();
+            self.save(false);
         }
-        if self.touch.pressed(Button::Blocks) {
-            self.screen = Screen::Inventory;
-        }
-        if self.touch.pressed(Button::Fly) {
-            self.player.flying = !self.player.flying;
-            self.player.vel.y = 0.0;
+        if self.touch.inventory && playing {
+            self.open_screen(Screen::Inventory);
         }
         if let Some(slot) = self.touch.tapped_slot {
             self.selected = slot;
@@ -262,44 +460,29 @@ impl Game {
                 Screen::Playing => {
                     self.screen = Screen::Paused;
                     self.set_grab(false);
-                    self.save_quiet();
+                    self.save(false);
                 }
-                _ => {
+                Screen::Paused => {
                     self.screen = Screen::Playing;
                     self.set_grab(true);
                 }
+                Screen::Inventory | Screen::Table(_) | Screen::Furnace(_) | Screen::Chest(_) => self.close_screen(),
+                _ => {}
             }
         }
         if is_key_pressed(KeyCode::E) {
             match self.screen {
-                Screen::Playing => {
-                    self.screen = Screen::Inventory;
-                    self.set_grab(false);
-                }
-                Screen::Inventory => {
-                    self.screen = Screen::Playing;
-                    self.set_grab(true);
-                }
+                Screen::Playing => self.open_screen(Screen::Inventory),
+                Screen::Inventory | Screen::Table(_) | Screen::Furnace(_) | Screen::Chest(_) => self.close_screen(),
                 _ => {}
             }
         }
         if is_key_pressed(KeyCode::F3) {
             self.show_debug = !self.show_debug;
         }
-        if is_key_pressed(KeyCode::F1) {
-            self.show_help = if self.show_help > 0.0 { 0.0 } else { 1e9 };
-        }
         if is_key_pressed(KeyCode::F5) {
-            self.save();
+            self.save(true);
         }
-        if is_key_pressed(KeyCode::Equal) || is_key_pressed(KeyCode::KpAdd) {
-            self.render_dist = (self.render_dist + 1).min(16);
-        }
-        if is_key_pressed(KeyCode::Minus) || is_key_pressed(KeyCode::KpSubtract) {
-            self.render_dist = (self.render_dist - 1).max(3);
-        }
-
-        // hotbar selection
         let keys = [
             KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5,
             KeyCode::Key6, KeyCode::Key7, KeyCode::Key8, KeyCode::Key9,
@@ -310,7 +493,7 @@ impl Game {
             }
         }
         let wheel = mouse_wheel().1;
-        if self.screen == Screen::Playing && wheel != 0.0 {
+        if playing && wheel != 0.0 {
             let d = if wheel > 0.0 { 8 } else { 1 };
             self.selected = (self.selected + d) % 9;
         }
@@ -320,20 +503,13 @@ impl Game {
         self.last_mouse = mouse;
 
         let mut input = Input { forward: 0.0, strafe: 0.0, jump: false, sneak: false, sprint: false };
-        if self.screen == Screen::Playing {
-            let (look, sens) = if self.touch.active {
-                (self.touch.look_delta, 0.0065)
-            } else {
-                (md, 0.0026)
-            };
+        if playing {
+            let (look, sens) = if self.touch.active { (self.touch.look_delta, 0.0065) } else { (md, 0.0026) };
             self.player.yaw += look.x * sens;
             self.player.pitch = (self.player.pitch - look.y * sens).clamp(-1.55, 1.55);
 
-            let (ts, tf, tsprint) = self.touch.movement();
-            input.strafe += ts;
-            input.forward += tf;
-            input.sprint = tsprint;
-
+            input.forward = self.touch.forward;
+            input.strafe = self.touch.strafe;
             if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
                 input.forward += 1.0;
             }
@@ -346,107 +522,447 @@ impl Game {
             if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
                 input.strafe -= 1.0;
             }
-            input.jump = is_key_down(KeyCode::Space) || self.touch.held(Button::Jump);
-            input.sneak = is_key_down(KeyCode::LeftShift) || self.touch.held(Button::Down);
-            input.sprint |= is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::R);
-            if is_key_pressed(KeyCode::F) {
+            input.jump = is_key_down(KeyCode::Space) || self.touch.jump;
+            input.sneak = is_key_down(KeyCode::LeftShift)
+                || self.touch.descend
+                || (self.touch.sneak_toggle && !self.player.flying);
+            input.sprint = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::R);
+
+            // flying: creative only (F, double space, double tap on jump)
+            let mut toggle_fly = is_key_pressed(KeyCode::F) || self.touch.double_jump;
+            if is_key_pressed(KeyCode::Space) {
+                let now = get_time();
+                if now - self.last_space < 0.3 {
+                    toggle_fly = true;
+                }
+                self.last_space = now;
+            }
+            if toggle_fly && self.mode.creative() {
                 self.player.flying = !self.player.flying;
                 self.player.vel.y = 0.0;
             }
+            if is_key_pressed(KeyCode::Q) {
+                self.drop_held();
+            }
+            if input.jump && self.player.on_ground && !self.player.flying {
+                self.player.hunger -= 0.04;
+            }
         }
 
-        // physics in small sub-steps to avoid tunnelling
-        let steps = ((self.player.vel.length() * dt) / 0.3).ceil().clamp(1.0, 8.0) as i32;
-        for _ in 0..steps {
-            self.player.update(&self.world, &input, dt / steps as f32);
-        }
-        if self.player.pos.y < -30.0 {
-            self.player.pos = self.spawn;
-            self.player.vel = Vec3::ZERO;
+        if matches!(self.screen, Screen::Playing | Screen::Inventory | Screen::Table(_) | Screen::Furnace(_) | Screen::Chest(_)) {
+            // physics in small sub-steps to avoid tunnelling
+            let steps = ((self.player.vel.length() * dt) / 0.3).ceil().clamp(1.0, 8.0) as i32;
+            for _ in 0..steps {
+                self.player.update(&self.world, &input, dt / steps as f32);
+            }
+            if self.player.on_ground && self.player.flying {
+                self.player.flying = false;
+            }
+            if !self.mode.creative() {
+                self.player.flying = false;
+            }
+            if self.player.pos.y < -30.0 {
+                if self.mode.creative() {
+                    self.player.pos = self.spawn;
+                    self.player.vel = Vec3::ZERO;
+                } else {
+                    self.hurt(1000.0, None);
+                }
+            }
         }
 
-        if self.screen == Screen::Playing {
+        if playing {
             self.interact(dt);
         } else {
             self.mining = None;
         }
+    }
 
-        self.autosave_timer += dt;
-        if self.autosave_timer > 60.0 {
-            self.save_quiet();
+    fn drop_held(&mut self) {
+        if let Some(st) = self.inv.slots[self.selected] {
+            self.inv.take_one(self.selected);
+            let p = self.player.eye() + self.player.look_dir() * 0.6;
+            self.entities.spawn_drop(p, Stack { count: 1, ..st });
         }
     }
 
     fn interact(&mut self, dt: f32) {
-        let hit = raycast(&self.world, self.player.eye(), self.player.look_dir(), REACH);
         self.place_cooldown -= dt;
-
-        // with a touch screen the simulated mouse is ignored; on-screen buttons are used instead
-        let mouse = !self.touch.active;
-        let break_down = (mouse && is_mouse_button_down(MouseButton::Left)) || self.touch.held(Button::Break);
-        let place_pressed = (mouse && is_mouse_button_pressed(MouseButton::Right)) || self.touch.pressed(Button::Place);
-        let place_down = (mouse && is_mouse_button_down(MouseButton::Right)) || self.touch.held(Button::Place);
-
-        // breaking
-        if break_down {
-            if let Some(h) = &hit {
-                let b = self.world.get(h.block.0, h.block.1, h.block.2);
-                let hardness = b.hardness();
-                let progress = match self.mining {
-                    Some((p, t)) if p == h.block => t + dt,
-                    _ => dt,
-                };
-                if hardness >= 0.0 && progress >= hardness {
-                    let (x, y, z) = h.block;
-                    self.world.set(x, y, z, Block::Air);
-                    if self.world.get(x, y + 1, z).shape() == Shape::Cross {
-                        self.world.set(x, y + 1, z, Block::Air);
-                    }
-                    self.mining = None;
-                } else {
-                    self.mining = Some((h.block, progress));
+        self.attack_cooldown -= dt;
+        self.eat_cooldown -= dt;
+        if self.touch.active {
+            if let Some(p) = self.touch.tap {
+                let dir = self.screen_ray(p);
+                self.tap_action(dir);
+            }
+            match self.touch.hold {
+                Some(p) => {
+                    let dir = self.screen_ray(p);
+                    self.break_step(dir, dt);
                 }
+                None => self.mining = None,
+            }
+        } else {
+            let dir = self.player.look_dir();
+            if is_mouse_button_pressed(MouseButton::Left) && self.try_attack(dir) {
+                self.mining = None;
+            } else if is_mouse_button_down(MouseButton::Left) {
+                self.break_step(dir, dt);
             } else {
                 self.mining = None;
             }
-        } else {
-            self.mining = None;
-        }
-
-        // placing
-        if place_pressed {
-            self.place_cooldown = 0.0;
-        }
-        if place_down && self.place_cooldown <= 0.0 {
-            if let Some(h) = &hit {
-                let (x, y, z) = h.before;
-                let cur = self.world.get(x, y, z);
-                let b = self.hotbar[self.selected];
-                let replaceable = matches!(cur, Block::Air | Block::Water) || cur.shape() == Shape::Cross;
-                let blocked = b.is_solid() && self.player.overlaps_block(x, y, z);
-                let below = self.world.get(x, y - 1, z);
-                let plant_ok = b.shape() != Shape::Cross || matches!(below, Block::Grass | Block::Dirt | Block::SnowGrass);
-                if replaceable && !blocked && plant_ok && (0..CH).contains(&y) {
-                    self.world.set(x, y, z, b);
-                    self.place_cooldown = 0.22;
-                }
+            if is_mouse_button_pressed(MouseButton::Right) {
+                self.place_cooldown = 0.0;
             }
-        }
-
-        // pick block
-        if mouse && is_mouse_button_pressed(MouseButton::Middle) {
-            if let Some(h) = &hit {
-                let b = self.world.get(h.block.0, h.block.1, h.block.2);
-                if b != Block::Bedrock {
-                    if let Some(i) = self.hotbar.iter().position(|&x| x == b) {
-                        self.selected = i;
-                    } else {
-                        self.hotbar[self.selected] = b;
-                    }
+            if is_mouse_button_down(MouseButton::Right) && self.place_cooldown <= 0.0 {
+                self.use_action(dir);
+            }
+            if is_mouse_button_pressed(MouseButton::Middle) && self.mode.creative() {
+                if let Some(h) = raycast(&self.world, self.player.eye(), dir, REACH) {
+                    let it = Item::block(self.world.get(h.block.0, h.block.1, h.block.2));
+                    self.inv.slots[self.selected] = Some(Stack::new(it, 64));
                 }
             }
         }
     }
+
+    /// Hits the mob under the ray if there is one closer than any block. Returns true if a mob was hit.
+    fn try_attack(&mut self, dir: Vec3) -> bool {
+        let eye = self.player.eye();
+        let Some((i, t)) = self.entities.ray_mob(eye, dir, ATTACK_REACH) else { return false };
+        if let Some(h) = raycast(&self.world, eye, dir, t) {
+            let c = vec3(h.block.0 as f32 + 0.5, h.block.1 as f32 + 0.5, h.block.2 as f32 + 0.5);
+            if c.distance(eye) + 0.5 < t {
+                return false;
+            }
+        }
+        if self.attack_cooldown > 0.0 {
+            return true;
+        }
+        self.attack_cooldown = 0.35;
+        let held = self.held();
+        let mut dmg = held.map_or(1.0, |i| i.attack_damage());
+        if self.player.vel.y < -1.0 {
+            dmg *= 1.5; // critical hit while falling
+        }
+        let kind = self.entities.mobs[i].kind;
+        let died = self.entities.hit_mob(i, dmg, self.player.pos);
+        if held.is_some_and(|i| i.as_tool().is_some()) && !self.mode.creative() && self.inv.wear(self.selected) {
+            self.msg("Инструмент сломался");
+        }
+        self.player.hunger -= 0.05;
+        if died && kind == MobKind::Guardian {
+            self.msg("Древний Страж повержен!");
+        }
+        true
+    }
+
+    fn tap_action(&mut self, dir: Vec3) {
+        if !self.try_attack(dir) {
+            self.place_cooldown = 0.0;
+            self.use_action(dir);
+        }
+    }
+
+    fn use_action(&mut self, dir: Vec3) {
+        let eye = self.player.eye();
+        let hit = raycast(&self.world, eye, dir, REACH);
+        let sneaking = is_key_down(KeyCode::LeftShift) || self.touch.sneak_toggle;
+        if let Some(h) = &hit {
+            let b = self.world.get(h.block.0, h.block.1, h.block.2);
+            if !sneaking {
+                match b {
+                    Block::CraftingTable => return self.open_screen(Screen::Table(h.block)),
+                    Block::Furnace => {
+                        self.world.block_entities.entry(h.block).or_insert_with(|| BlockEntity::Furnace(Furnace::default()));
+                        return self.open_screen(Screen::Furnace(h.block));
+                    }
+                    Block::Chest => {
+                        self.world.block_entities.entry(h.block).or_insert_with(|| BlockEntity::Chest(vec![None; 27]));
+                        return self.open_screen(Screen::Chest(h.block));
+                    }
+                    Block::Altar => {
+                        if self.entities.boss().is_some() {
+                            self.msg("Страж уже пробудился!");
+                        } else {
+                            let (x, y, z) = h.block;
+                            self.world.set(x, y, z, Block::Obsidian);
+                            self.entities.summon_boss(vec3(x as f32 + 0.5, y as f32 + 2.0, z as f32 + 0.5));
+                            self.msg("Древний Страж пробудился!");
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let held = self.inv.slots[self.selected];
+        // eating
+        if let Some(food) = held.and_then(|s| s.item.food()) {
+            if !self.mode.creative() && self.player.hunger < 19.5 && self.eat_cooldown <= 0.0 {
+                self.player.hunger = (self.player.hunger + food as f32).min(20.0);
+                self.inv.take_one(self.selected);
+                self.eat_cooldown = 0.6;
+                self.place_cooldown = 0.6;
+                self.entities.burst(eye + dir * 0.5, Color::new(0.8, 0.5, 0.3, 1.0), 6, 2.0);
+            }
+            return;
+        }
+        // placing
+        let Some(h) = hit else { return };
+        let Some(st) = held else { return };
+        let Some(b) = st.item.as_block() else { return };
+        if !self.mode.can_build() {
+            return;
+        }
+        let (x, y, z) = h.before;
+        let cur = self.world.get(x, y, z);
+        let replaceable = matches!(cur, Block::Air | Block::Water) || cur.shape() == Shape::Cross;
+        let blocked = b.is_solid() && self.player.overlaps_block(x, y, z);
+        let mob_blocked = b.is_solid()
+            && self.entities.mobs.iter().any(|m| {
+                let (hw, hh) = m.kind.size();
+                (x as f32) < m.pos.x + hw
+                    && x as f32 + 1.0 > m.pos.x - hw
+                    && (y as f32) < m.pos.y + hh
+                    && y as f32 + 1.0 > m.pos.y
+                    && (z as f32) < m.pos.z + hw
+                    && z as f32 + 1.0 > m.pos.z - hw
+            });
+        let below = self.world.get(x, y - 1, z);
+        let plant_ok = b.shape() != Shape::Cross || matches!(below, Block::Grass | Block::Dirt | Block::SnowGrass);
+        if replaceable && !blocked && !mob_blocked && plant_ok && (0..CH).contains(&y) {
+            self.world.set(x, y, z, b);
+            match b {
+                Block::Chest => {
+                    self.world.block_entities.insert((x, y, z), BlockEntity::Chest(vec![None; 27]));
+                }
+                Block::Furnace => {
+                    self.world.block_entities.insert((x, y, z), BlockEntity::Furnace(Furnace::default()));
+                }
+                _ => {}
+            }
+            if !self.mode.creative() {
+                self.inv.take_one(self.selected);
+            }
+            self.place_cooldown = 0.22;
+        }
+    }
+
+    fn break_step(&mut self, dir: Vec3, dt: f32) {
+        if !self.mode.can_build() {
+            self.mining = None;
+            return;
+        }
+        let Some(h) = raycast(&self.world, self.player.eye(), dir, REACH) else {
+            self.mining = None;
+            return;
+        };
+        let b = self.world.get(h.block.0, h.block.1, h.block.2);
+        if self.mode.creative() {
+            if self.place_cooldown <= 0.0 {
+                self.do_break(h.block, false);
+                self.place_cooldown = 0.25;
+            }
+            self.mining = None;
+            return;
+        }
+        let (total, _) = break_info(b, self.held());
+        if !total.is_finite() {
+            self.mining = None;
+            return;
+        }
+        let progress = match &self.mining {
+            Some(m) if m.pos == h.block => m.progress + dt,
+            _ => dt,
+        };
+        if progress >= total {
+            self.do_break(h.block, true);
+            self.mining = None;
+        } else {
+            self.mining = Some(Mining { pos: h.block, progress, total });
+        }
+    }
+
+    fn do_break(&mut self, (x, y, z): Pos, survival: bool) {
+        let b = self.world.get(x, y, z);
+        let held = self.held();
+        self.world.set(x, y, z, Block::Air);
+        let center = vec3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+        self.entities.block_burst(center, block_color(b));
+        // contents of chests and furnaces spill out
+        if let Some(be) = self.world.block_entities.remove(&(x, y, z)) {
+            let stacks: Vec<Stack> = match be {
+                BlockEntity::Chest(s) => s.into_iter().flatten().collect(),
+                BlockEntity::Furnace(f) => [f.input, f.fuel, f.output].into_iter().flatten().collect(),
+            };
+            for st in stacks {
+                self.entities.spawn_drop(center, st);
+            }
+        }
+        if survival {
+            let (_, ok) = break_info(b, held);
+            if ok {
+                let r = self.entities.rand();
+                for st in block_drops(b, r) {
+                    self.entities.spawn_drop(center, st);
+                }
+            }
+            if held.is_some_and(|i| i.as_tool().is_some()) && self.inv.wear(self.selected) {
+                self.msg("Инструмент сломался");
+            }
+            self.player.hunger -= 0.02;
+        }
+        // plants on top lose their support
+        let above = self.world.get(x, y + 1, z);
+        if above.shape() == Shape::Cross || above == Block::Cactus && b == Block::Cactus {
+            self.world.set(x, y + 1, z, Block::Air);
+            if survival {
+                for st in block_drops(above, 1.0) {
+                    self.entities.spawn_drop(center + vec3(0.0, 1.0, 0.0), st);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ survival
+
+    fn hurt(&mut self, amount: f32, from: Option<Vec3>) {
+        if self.mode.creative() || self.screen == Screen::Dead || self.player.hurt_timer > 0.0 || amount <= 0.0 {
+            return;
+        }
+        self.player.health -= amount;
+        self.player.hurt_timer = 0.5;
+        if let Some(f) = from {
+            let mut d = self.player.pos - f;
+            d.y = 0.0;
+            self.player.vel += d.normalize_or_zero() * 7.0 + vec3(0.0, 5.0, 0.0);
+        }
+        if self.player.health <= 0.0 {
+            self.die();
+        }
+    }
+
+    fn die(&mut self) {
+        self.player.health = 0.0;
+        self.mining = None;
+        if matches!(self.screen, Screen::Inventory | Screen::Table(_) | Screen::Furnace(_) | Screen::Chest(_)) {
+            self.close_screen();
+        }
+        if self.mode != GameMode::Hardcore {
+            let p = self.player.pos + vec3(0.0, 1.0, 0.0);
+            for s in self.inv.slots.iter_mut() {
+                if let Some(st) = s.take() {
+                    self.entities.spawn_drop(p, st);
+                }
+            }
+        } else {
+            // one life: the world is gone
+            let _ = storage::save(&[]);
+            self.has_save = false;
+        }
+        self.screen = Screen::Dead;
+        self.set_grab(false);
+    }
+
+    fn survival_tick(&mut self, dt: f32) {
+        self.player.hurt_timer = (self.player.hurt_timer - dt).max(0.0);
+        if self.mode.creative() {
+            let p = &mut self.player;
+            p.health = 20.0;
+            p.hunger = 20.0;
+            p.air = 10.0;
+            p.landed_fall = 0.0;
+            return;
+        }
+        if self.screen == Screen::Dead {
+            return;
+        }
+        let peaceful = self.difficulty == Difficulty::Peaceful;
+        // hunger
+        if peaceful {
+            self.player.hunger = 20.0;
+        } else {
+            let rate = if self.player.sprinting { 1.0 / 25.0 } else { 1.0 / 90.0 };
+            self.player.hunger = (self.player.hunger - rate * dt).max(0.0);
+        }
+        self.player.hunger = self.player.hunger.max(0.0);
+        self.regen_timer += dt;
+        let regen_every = if peaceful { 1.5 } else { 4.0 };
+        if self.regen_timer >= regen_every {
+            self.regen_timer = 0.0;
+            if self.player.health < 20.0 && (self.player.hunger >= 18.0 || peaceful) {
+                self.player.health = (self.player.health + 1.0).min(20.0);
+                if !peaceful {
+                    self.player.hunger -= 0.6;
+                }
+            } else if self.player.hunger <= 0.0 {
+                // starving: easy stops at 5 hearts, normal at half a heart, hard can kill
+                let floor = match self.difficulty {
+                    Difficulty::Easy => 10.0,
+                    Difficulty::Normal => 1.0,
+                    _ => 0.0,
+                };
+                if self.player.health > floor {
+                    self.player.hurt_timer = 0.0;
+                    self.hurt(1.0, None);
+                }
+            }
+        }
+        // falling
+        let fall = self.player.landed_fall;
+        self.player.landed_fall = 0.0;
+        if fall > 3.5 && !self.player.in_water {
+            self.player.hurt_timer = 0.0;
+            self.hurt((fall - 3.0).floor(), None);
+        }
+        // breath
+        if self.player.head_in_water {
+            self.player.air -= dt;
+            if self.player.air <= 0.0 {
+                self.player.air = 0.0;
+                self.drown_timer += dt;
+                if self.drown_timer >= 1.0 {
+                    self.drown_timer = 0.0;
+                    self.player.hurt_timer = 0.0;
+                    self.hurt(2.0, None);
+                }
+            }
+        } else {
+            self.player.air = (self.player.air + dt * 5.0).min(10.0);
+            self.drown_timer = 0.0;
+        }
+    }
+
+    fn world_tick(&mut self, dt: f32, daylight: f32) {
+        let ctxu = UpdateCtx {
+            dt,
+            daylight,
+            player_pos: self.player.pos,
+            player_targetable: !self.mode.creative() && self.screen != Screen::Dead,
+            hostile_spawning: self.difficulty != Difficulty::Peaceful,
+        };
+        let events = self.entities.update(&self.world, &ctxu);
+        let scale = self.difficulty.damage_scale();
+        for e in events {
+            match e {
+                Event::PlayerHit { damage, from } => self.hurt((damage * scale).max(0.5).round(), Some(from)),
+            }
+        }
+        // pick up items
+        if self.screen != Screen::Dead {
+            let inv = &mut self.inv;
+            self.entities.collect(self.player.pos, |st| inv.add(st));
+        }
+        // furnaces keep burning
+        for be in self.world.block_entities.values_mut() {
+            if let BlockEntity::Furnace(f) = be {
+                f.tick(dt);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ rendering
 
     fn sky(&self) -> (Vec3, f32, [f32; 3]) {
         let a = self.time_of_day * std::f32::consts::TAU;
@@ -460,6 +976,18 @@ impl Game {
         let dusk = (1.0 - (e.abs() / 0.25)).clamp(0.0, 1.0);
         sky = sky.lerp(vec3(0.95, 0.5, 0.3), dusk * 0.45);
         (sun_dir, daylight, [sky.x, sky.y, sky.z])
+    }
+
+    /// Direction the player is aiming with, if any.
+    fn aim(&self) -> Option<Vec3> {
+        if self.screen != Screen::Playing {
+            return None;
+        }
+        if self.touch.active {
+            self.touch.hold.map(|p| self.screen_ray(p))
+        } else {
+            Some(self.player.look_dir())
+        }
     }
 
     fn draw_world(&mut self) {
@@ -494,23 +1022,16 @@ impl Game {
             ..Default::default()
         };
         let view_proj = cam.matrix();
+        self.view_proj = view_proj;
 
         {
             let mut gl = unsafe { get_internal_gl() };
             gl.flush();
-            let fp = FrameParams {
-                view_proj,
-                cam: eye,
-                fog_color: sky,
-                daylight,
-                fog_start,
-                fog_end,
-            };
+            let fp = FrameParams { view_proj, cam: eye, fog_color: sky, daylight, fog_start, fog_end };
             self.draw_calls = self.renderer.draw(gl.quad_context, &fp, sky);
         }
 
         set_camera(&cam);
-        // sun and moon
         if !underwater {
             let sun = eye + sun_dir * 300.0;
             draw_cube(sun, vec3(30.0, 30.0, 30.0), None, Color::new(1.0, 0.95, 0.7, 1.0));
@@ -536,276 +1057,639 @@ impl Game {
             }
         }
 
+        self.entities.draw(&self.world, &self.atlas_tex, daylight, eye);
+
         // targeted block outline and crack overlay
-        if self.screen == Screen::Playing {
-            if let Some(h) = raycast(&self.world, eye, dir, REACH) {
+        if let Some(adir) = self.aim() {
+            if let Some(h) = raycast(&self.world, eye, adir, REACH) {
                 let (x, y, z) = h.block;
                 let c = vec3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
                 draw_cube_wires(c, vec3(1.004, 1.004, 1.004), Color::new(0.0, 0.0, 0.0, 0.8));
-                if let Some((p, t)) = self.mining {
-                    let b = self.world.get(p.0, p.1, p.2);
-                    let hard = b.hardness().max(0.01);
-                    let stage = ((t / hard) * 8.0).clamp(0.0, 7.0) as u16;
-                    draw_crack(&self.atlas_tex, p, tile::CRACK0 + stage);
-                }
             }
+        }
+        if let Some(m) = &self.mining {
+            let stage = ((m.progress / m.total) * 8.0).clamp(0.0, 7.0) as u16;
+            draw_crack(&self.atlas_tex, m.pos, tile::CRACK0 + stage);
         }
         set_default_camera();
 
         if underwater {
             draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.1, 0.25, 0.7, 0.25));
         }
-    }
-
-    fn draw_icon(&self, b: Block, x: f32, y: f32, size: f32) {
-        let t = b.tiles();
-        let tile_id = if b.shape() == Shape::Cube { t[2] } else { t[0] };
-        let (u, v, s) = mesher::tile_uv(tile_id);
-        let px = atlas::ATLAS as f32;
-        draw_texture_ex(
-            &self.atlas_tex,
-            x,
-            y,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(size, size)),
-                source: Some(Rect::new(u * px, v * px, s * px, s * px)),
-                ..Default::default()
-            },
-        );
-        if b.shape() == Shape::Cube {
-            // a strip of the side texture to suggest a 3D block
-            let (u2, v2, s2) = mesher::tile_uv(t[0]);
-            draw_texture_ex(
-                &self.atlas_tex,
-                x,
-                y + size * 0.72,
-                Color::new(0.75, 0.75, 0.75, 1.0),
-                DrawTextureParams {
-                    dest_size: Some(vec2(size, size * 0.28)),
-                    source: Some(Rect::new(u2 * px, v2 * px, s2 * px, s2 * px * 0.28)),
-                    ..Default::default()
-                },
-            );
+        if self.player.hurt_timer > 0.3 && !self.mode.creative() {
+            draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.8, 0.0, 0.0, 0.25));
         }
     }
 
+    // ------------------------------------------------------------ HUD
+
     fn draw_hud(&mut self, dt: f32) {
         let (w, h) = (screen_width(), screen_height());
-        // crosshair
-        if self.screen == Screen::Playing {
+        let (x0, y0, slot) = touch::hotbar_layout();
+        let playing = self.screen == Screen::Playing;
+
+        if playing && !self.touch.active {
             let c = Color::new(1.0, 1.0, 1.0, 0.85);
             draw_rectangle(w / 2.0 - 9.0, h / 2.0 - 1.0, 18.0, 2.0, c);
             draw_rectangle(w / 2.0 - 1.0, h / 2.0 - 9.0, 2.0, 18.0, c);
         }
+
+        if matches!(self.screen, Screen::Title | Screen::NewWorld) {
+            return;
+        }
+
+        // boss bar
+        if let Some(b) = self.entities.boss() {
+            let bw = (w * 0.5).min(420.0);
+            let bx = w / 2.0 - bw / 2.0;
+            let f = (b.health / MobKind::Guardian.max_health()).clamp(0.0, 1.0);
+            ui::centered_text(MobKind::Guardian.name(), w / 2.0, 22.0, 18.0, Color::new(0.6, 1.0, 0.95, 1.0));
+            draw_rectangle(bx, 28.0, bw, 8.0, Color::new(0.05, 0.1, 0.1, 0.85));
+            draw_rectangle(bx, 28.0, bw * f, 8.0, Color::new(0.3, 0.95, 0.9, 1.0));
+            draw_rectangle_lines(bx, 28.0, bw, 8.0, 1.0, BLACK);
+        }
+
         // hotbar
-        let (x0, y0, slot) = touch::hotbar_layout();
-        let pad = slot * 0.16;
-        draw_rectangle(x0 - 4.0, y0 - 4.0, slot * 9.0 + 8.0, slot + 8.0, Color::new(0.0, 0.0, 0.0, 0.45));
+        draw_rectangle(x0 - 3.0, y0 - 3.0, slot * 9.0 + 6.0, slot + 6.0, Color::new(0.05, 0.05, 0.05, 0.8));
         for i in 0..9 {
-            let x = x0 + i as f32 * slot;
-            draw_rectangle_lines(x, y0, slot, slot, 2.0, Color::new(0.6, 0.6, 0.6, 0.8));
-            self.draw_icon(self.hotbar[i], x + pad, y0 + pad, slot - pad * 2.0);
-            if !self.touch.active {
-                text::draw(&format!("{}", i + 1), x + 3.0, y0 + 13.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.6));
+            let r = Rect::new(x0 + i as f32 * slot + 1.0, y0 + 1.0, slot - 2.0, slot - 2.0);
+            draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.35, 0.35, 0.35, 0.55));
+            if let Some(st) = &self.inv.slots[i] {
+                ui::draw_stack(&self.atlas_tex, st, r);
             }
         }
         let sx = x0 + self.selected as f32 * slot;
-        draw_rectangle_lines(sx - 3.0, y0 - 3.0, slot + 6.0, slot + 6.0, 4.0, WHITE);
-        let name = self.hotbar[self.selected].name();
-        let tw = text::measure(name, 24).width;
-        text::draw(name, w / 2.0 - tw / 2.0, y0 - 14.0, 24.0, WHITE);
+        draw_rectangle_lines(sx - 2.0, y0 - 2.0, slot + 4.0, slot + 4.0, 4.0, WHITE);
+        if self.touch.active {
+            let r = touch::more_button_rect();
+            draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.05, 0.05, 0.05, 0.8));
+            for k in 0..3 {
+                draw_circle(r.x + r.w * (0.28 + k as f32 * 0.22), r.y + r.h / 2.0, r.w * 0.07, WHITE);
+            }
+        }
 
-        if self.touch.active && self.screen == Screen::Playing {
-            self.touch.draw(self.player.flying);
+        // health, hunger and air
+        if !self.mode.creative() {
+            let icon = (slot * 0.42).clamp(12.0, 18.0);
+            let yy = y0 - icon - 4.0;
+            let px = atlas::ATLAS as f32;
+            let draw_icon = |t: u16, x: f32, y: f32| {
+                let (u, v, s) = mesher::tile_uv(t);
+                draw_texture_ex(
+                    &self.atlas_tex,
+                    x,
+                    y,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(icon, icon)),
+                        source: Some(Rect::new(u * px, v * px, s * px, s * px)),
+                        ..Default::default()
+                    },
+                );
+            };
+            let shake = if self.player.health <= 4.0 { ((get_time() * 30.0).sin() * 1.5) as f32 } else { 0.0 };
+            let hp = self.player.health.max(0.0).ceil() as i32;
+            for i in 0..10 {
+                let t = if hp >= (i + 1) * 2 {
+                    tile::HEART_FULL
+                } else if hp == i * 2 + 1 {
+                    tile::HEART_HALF
+                } else {
+                    tile::HEART_EMPTY
+                };
+                draw_icon(t, x0 + i as f32 * (icon - 1.0), yy + if i % 2 == 0 { shake } else { -shake });
+            }
+            let food = self.player.hunger.max(0.0).ceil() as i32;
+            for i in 0..10 {
+                let t = if food >= (i + 1) * 2 {
+                    tile::FOOD_FULL
+                } else if food == i * 2 + 1 {
+                    tile::FOOD_HALF
+                } else {
+                    tile::FOOD_EMPTY
+                };
+                draw_icon(t, x0 + slot * 9.0 - (i + 1) as f32 * (icon - 1.0), yy);
+            }
+            if self.player.head_in_water || self.player.air < 10.0 {
+                let n = (self.player.air.ceil() as i32).clamp(0, 10);
+                for i in 0..n {
+                    draw_icon(tile::BUBBLE, x0 + slot * 9.0 - (i + 1) as f32 * (icon - 1.0), yy - icon - 2.0);
+                }
+            }
+        }
+
+        if playing {
+            if let Some(st) = self.inv.slots[self.selected] {
+                let name = st.item.name();
+                let iy = if self.mode.creative() { y0 - 10.0 } else { y0 - slot * 0.42 - 16.0 };
+                ui::centered_text(&name, w / 2.0, iy, 18.0, WHITE);
+            }
+            if self.touch.active {
+                let prog = self.mining.as_ref().zip(self.touch.hold).map(|(m, p)| (p, m.progress / m.total));
+                self.touch.draw(self.player.flying, prog);
+            }
         }
 
         if let Some((msg, t)) = &mut self.message {
             *t -= dt;
             let a = t.clamp(0.0, 1.0);
-            let tw = text::measure(msg.as_str(), 26).width;
-            text::draw(msg.as_str(), w / 2.0 - tw / 2.0, 40.0, 26.0, Color::new(1.0, 1.0, 0.6, a));
+            ui::centered_text(msg.as_str(), w / 2.0, h * 0.3, 22.0, Color::new(1.0, 1.0, 0.6, a));
             if *t <= 0.0 {
                 self.message = None;
+            }
+        }
+
+        if self.help_timer > 0.0 && playing {
+            self.help_timer -= dt;
+            let lines: &[&str] = if self.touch.active {
+                &[
+                    "Стрелки - ходьба, кружок - присесть",
+                    "Веди пальцем - обзор, нажми - ударить/поставить",
+                    "Держи палец на блоке - сломать",
+                    "Кнопка ... - инвентарь и крафт",
+                ]
+            } else {
+                &[
+                    "WASD - ходьба, Пробел - прыжок, Shift - присесть, Ctrl - бег",
+                    "ЛКМ - ударить/ломать, ПКМ - поставить/использовать/есть",
+                    "E - инвентарь, Q - выбросить, Esc - меню",
+                    "В творческом: двойной пробел - полёт",
+                ]
+            };
+            let a = self.help_timer.min(1.0);
+            for (i, l) in lines.iter().enumerate() {
+                ui::shadow_text(l, 10.0, 22.0 + i as f32 * 20.0, 17.0, Color::new(1.0, 1.0, 1.0, a));
             }
         }
 
         if self.show_debug {
             let p = self.player.pos;
             let (cx, cz) = chunk_of(p.x.floor() as i32, p.z.floor() as i32);
-            let target = raycast(&self.world, self.player.eye(), self.player.look_dir(), REACH)
-                .map(|h| format!("{} в {:?}", self.world.get(h.block.0, h.block.1, h.block.2).name(), h.block))
-                .unwrap_or_else(|| "-".into());
             let lines = [
                 format!("Kuboria  {} кадр/с", get_fps()),
-                format!("XYZ: {:.2} / {:.2} / {:.2}", p.x, p.y, p.z),
-                format!("Чанк: {} {}   загружено: {}  секций: {}", cx, cz, self.world.chunks.len(), self.renderer.section_count()),
-                format!("Вызовов отрисовки: {}   дальность: {}", self.draw_calls, self.render_dist),
-                format!("Время: {:.2}   сид: {}", self.time_of_day, self.world.seed),
-                format!("Смотрю на: {}", target),
-                format!("Полёт: {}  В воде: {}", if self.player.flying { "да" } else { "нет" }, if self.player.in_water { "да" } else { "нет" }),
+                format!("XYZ: {:.1} / {:.1} / {:.1}   чанк {} {}", p.x, p.y, p.z, cx, cz),
+                format!("Мобов: {}  предметов: {}", self.entities.mobs.len(), self.entities.drops.len()),
+                format!("Секций: {}  вызовов: {}  сид: {}", self.renderer.section_count(), self.draw_calls, self.world.seed),
             ];
-            draw_rectangle(4.0, 4.0, 520.0, lines.len() as f32 * 22.0 + 10.0, Color::new(0.0, 0.0, 0.0, 0.5));
+            draw_rectangle(4.0, 100.0, 460.0, lines.len() as f32 * 20.0 + 8.0, Color::new(0.0, 0.0, 0.0, 0.5));
             for (i, l) in lines.iter().enumerate() {
-                text::draw(l, 10.0, 24.0 + i as f32 * 22.0, 20.0, WHITE);
+                text::draw(l, 10.0, 118.0 + i as f32 * 20.0, 17.0, WHITE);
             }
         }
+    }
 
-        if self.show_help > 0.0 && self.screen == Screen::Playing {
-            self.show_help -= dt;
-            let lines: &[&str] = if self.touch.active {
-                &[
-                    "Левая сторона: ходьба (отведи дальше - бег)",
-                    "Правая сторона: веди пальцем - обзор",
-                    "ЛОМАТЬ - держать, СТАВИТЬ - нажать",
-                    "Нажми на ячейку внизу, чтобы выбрать блок",
-                ]
-            } else {
-                &[
-                    "WASD - ходьба   Мышь - обзор   Пробел - прыжок   Shift - красться",
-                    "Ctrl или R - бег   F - полёт   ЛКМ - ломать   ПКМ - ставить",
-                    "1-9, колесо - выбор блока   E - блоки   Esc - меню   F5 - сохранить",
-                    "F3 - отладка   +/- - дальность   F1 - скрыть подсказку",
-                ]
-            };
-            let y = if self.show_debug { 200.0 } else { 10.0 };
-            let bw = lines.iter().map(|l| text::measure(l, 20).width).fold(0.0, f32::max) + 20.0;
-            draw_rectangle(4.0, y, bw, 100.0, Color::new(0.0, 0.0, 0.0, 0.45));
-            for (i, l) in lines.iter().enumerate() {
-                text::draw(l, 12.0, y + 24.0 + i as f32 * 22.0, 20.0, WHITE);
-            }
-        }
+    // ------------------------------------------------------------ menus
+
+    fn menu_button_layout(&self, n: usize) -> (f32, f32, f32, f32) {
+        let (w, h) = (screen_width(), screen_height());
+        let bh = (h * 0.1).clamp(28.0, 44.0);
+        let gap = bh * 1.22;
+        let bw = (w * 0.6).min(360.0);
+        let top = (h - gap * n as f32) / 2.0 + bh * 0.5;
+        (w / 2.0 - bw / 2.0, top, bw, bh)
     }
 
     /// Returns true if the game should quit.
     fn draw_menus(&mut self) -> bool {
         let (w, h) = (screen_width(), screen_height());
-        let (mx, my) = mouse_position();
-        let clicked = is_mouse_button_pressed(MouseButton::Left);
         match self.screen {
-            Screen::Playing => false,
-            Screen::Paused => {
-                draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.55));
-                let title = "Пауза";
+            Screen::Title => {
+                draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.35));
+                let ts = (h * 0.14).min(72.0);
+                ui::centered_text("KUBORIA", w / 2.0, h * 0.2 + ts * 0.5, ts, Color::new(0.95, 0.92, 0.8, 1.0));
+                ui::centered_text("мир из блоков", w / 2.0, h * 0.2 + ts * 0.95, ts * 0.3, Color::new(1.0, 0.9, 0.3, 1.0));
                 let web = cfg!(target_arch = "wasm32");
-                let buttons: &[&str] = if web {
-                    &["Продолжить", "Сохранить мир", "Новый мир"]
+                let n = if web { 2 } else { 3 };
+                let (bx, top, bw, bh) = self.menu_button_layout(n);
+                let top = top.max(h * 0.2 + ts * 1.3);
+                let gap = bh * 1.22;
+                let cont = if self.has_save {
+                    format!("Продолжить ({})", self.mode.name())
                 } else {
-                    &["Продолжить", "Сохранить мир", "Новый мир", "Сохранить и выйти"]
+                    "Продолжить".to_string()
                 };
-                let bh = (h * 0.11).min(46.0);
-                let gap = bh * 1.25;
-                let total = gap * buttons.len() as f32;
-                let top = (h - total) / 2.0 + bh * 0.4;
-                let ts = (bh * 1.0).min(48.0);
-                let tw = text::measure(title, ts as u16).width;
-                text::draw(title, w / 2.0 - tw / 2.0, top - bh * 0.6, ts, WHITE);
-                let mut result = false;
-                for (i, label) in buttons.iter().enumerate() {
-                    let bw = (w * 0.7).min(320.0);
-                    let bx = w / 2.0 - bw / 2.0;
-                    let by = top + i as f32 * gap;
-                    let hover = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
-                    draw_rectangle(bx, by, bw, bh, if hover { Color::new(0.45, 0.5, 0.7, 0.95) } else { Color::new(0.25, 0.25, 0.3, 0.95) });
-                    draw_rectangle_lines(bx, by, bw, bh, 2.0, Color::new(0.0, 0.0, 0.0, 0.8));
-                    let fs = bh * 0.6;
-                    let lw = text::measure(label, fs as u16).width;
-                    text::draw(label, w / 2.0 - lw / 2.0, by + bh * 0.67, fs, WHITE);
-                    if hover && clicked {
-                        match i {
-                            0 => {
-                                self.screen = Screen::Playing;
-                                self.set_grab(true);
-                            }
-                            1 => self.save(),
-                            2 => {
-                                self.reset_world();
-                                self.screen = Screen::Playing;
-                                self.set_grab(true);
-                            }
-                            _ => {
-                                self.save();
-                                result = true;
-                            }
-                        }
-                    }
-                }
-                result
-            }
-            Screen::Inventory => {
-                draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.5));
-                let blocks = Block::placeable();
-                let cols = 9;
-                let rows = (blocks.len() + cols - 1) / cols;
-                let cell = 56.0f32.min((w - 60.0) / cols as f32).min((h - 140.0) / rows as f32);
-                let pw = cols as f32 * cell + 30.0;
-                let ph = rows as f32 * cell + 100.0;
-                let px = w / 2.0 - pw / 2.0;
-                let py = (h / 2.0 - ph / 2.0).max(4.0);
-                draw_rectangle(px, py, pw, ph, Color::new(0.75, 0.75, 0.78, 0.95));
-                draw_rectangle_lines(px, py, pw, ph, 3.0, Color::new(0.2, 0.2, 0.2, 1.0));
-                let title = "Блоки - выбери блок для текущей ячейки";
-                let tsize = (22.0f32).min(22.0 * (pw - 30.0) / text::measure(title, 22).width);
-                text::draw(title, px + 15.0, py + 28.0, tsize, Color::new(0.15, 0.15, 0.15, 1.0));
-                // "Done" button
-                let (dw, dh) = (120.0, 34.0);
-                let (dx, dy) = (px + pw / 2.0 - dw / 2.0, py + ph - dh - 10.0);
-                let dhover = mx >= dx && mx <= dx + dw && my >= dy && my <= dy + dh;
-                draw_rectangle(dx, dy, dw, dh, if dhover { Color::new(0.45, 0.5, 0.7, 1.0) } else { Color::new(0.3, 0.3, 0.35, 1.0) });
-                let dwid = text::measure("Готово", 24).width;
-                text::draw("Готово", dx + dw / 2.0 - dwid / 2.0, dy + 24.0, 24.0, WHITE);
-                if dhover && clicked {
+                if ui::button(Rect::new(bx, top, bw, bh), &cont, self.has_save) {
                     self.screen = Screen::Playing;
+                    self.help_timer = 10.0;
                     self.set_grab(true);
                 }
-                let mut hover_name = None;
-                for (i, b) in blocks.iter().enumerate() {
-                    let x = px + 15.0 + (i % cols) as f32 * cell;
-                    let y = py + 40.0 + (i / cols) as f32 * cell;
-                    let hover = mx >= x && mx <= x + cell && my >= y && my <= y + cell;
-                    draw_rectangle(x + 2.0, y + 2.0, cell - 4.0, cell - 4.0, if hover { Color::new(1.0, 1.0, 1.0, 0.6) } else { Color::new(0.45, 0.45, 0.48, 1.0) });
-                    self.draw_icon(*b, x + cell * 0.18, y + cell * 0.18, cell * 0.64);
-                    if hover {
-                        hover_name = Some(b.name());
-                        if clicked {
-                            self.hotbar[self.selected] = *b;
-                            if self.touch.active {
-                                // on phones go straight back to the game
-                                self.screen = Screen::Playing;
-                            }
-                        }
-                    }
+                if ui::button(Rect::new(bx, top + gap, bw, bh), "Новый мир", true) {
+                    self.screen = Screen::NewWorld;
                 }
-                if let Some(n) = hover_name.filter(|_| !self.touch.active) {
-                    draw_rectangle(mx + 12.0, my - 26.0, text::measure(n, 22).width + 12.0, 28.0, Color::new(0.1, 0.05, 0.2, 0.9));
-                    text::draw(n, mx + 18.0, my - 6.0, 22.0, WHITE);
+                if !web && ui::button(Rect::new(bx, top + gap * 2.0, bw, bh), "Выход", true) {
+                    return true;
                 }
                 false
             }
+            Screen::NewWorld => {
+                draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.55));
+                let (bx, _, bw, bh) = self.menu_button_layout(7);
+                let gap = bh * 1.15;
+                let mut y = (h - gap * 6.2) / 2.0;
+                ui::centered_text("Новый мир", w / 2.0, y + bh * 0.3, bh * 0.7, WHITE);
+                y += bh * 0.7;
+                let modes = [GameMode::Survival, GameMode::Creative, GameMode::Adventure, GameMode::Hardcore];
+                let half = (bw - 8.0) / 2.0;
+                for (i, m) in modes.iter().enumerate() {
+                    let r = Rect::new(bx + (i % 2) as f32 * (half + 8.0), y + (i / 2) as f32 * gap, half, bh);
+                    let label = if self.new_mode == *m { format!("> {} <", m.name()) } else { m.name().to_string() };
+                    if ui::button(r, &label, true) {
+                        self.new_mode = *m;
+                    }
+                }
+                y += gap * 2.0;
+                let ds = (bh * 0.42).min(17.0);
+                ui::centered_text(self.new_mode.description(), w / 2.0, y + ds, ds, Color::new(0.85, 0.85, 0.85, 1.0));
+                y += ds * 1.8;
+                let hc = self.new_mode == GameMode::Hardcore;
+                let diff = if hc { Difficulty::Hard } else { self.new_difficulty };
+                if ui::button(Rect::new(bx, y, bw, bh), &format!("Сложность: {}", diff.name()), !hc) {
+                    self.new_difficulty = self.new_difficulty.next();
+                }
+                y += gap;
+                if ui::button(Rect::new(bx, y, half, bh), "Назад", true) {
+                    self.screen = Screen::Title;
+                }
+                if ui::button(Rect::new(bx + half + 8.0, y, half, bh), "Создать мир", true) {
+                    self.new_world(self.new_mode, self.new_difficulty);
+                    self.screen = Screen::Playing;
+                    self.set_grab(true);
+                }
+                false
+            }
+            Screen::Paused => {
+                draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.55));
+                let (bx, top, bw, bh) = self.menu_button_layout(5);
+                let gap = bh * 1.22;
+                ui::centered_text("Пауза", w / 2.0, top - bh * 0.4, bh * 0.8, WHITE);
+                if ui::button(Rect::new(bx, top, bw, bh), "Продолжить", true) {
+                    self.screen = Screen::Playing;
+                    self.set_grab(true);
+                }
+                let hc = self.mode == GameMode::Hardcore;
+                if ui::button(Rect::new(bx, top + gap, bw, bh), &format!("Сложность: {}", self.difficulty.name()), !hc) {
+                    self.difficulty = self.difficulty.next();
+                }
+                let max_rd = if cfg!(target_arch = "wasm32") { 10 } else { 16 };
+                if ui::button(Rect::new(bx, top + gap * 2.0, bw, bh), &format!("Дальность прорисовки: {}", self.render_dist), true) {
+                    self.render_dist = if self.render_dist >= max_rd { 3 } else { self.render_dist + 1 };
+                }
+                if ui::button(Rect::new(bx, top + gap * 3.0, bw, bh), "Сохранить", true) {
+                    self.save(true);
+                }
+                if ui::button(Rect::new(bx, top + gap * 4.0, bw, bh), "Сохранить и выйти в меню", true) {
+                    self.save(false);
+                    self.screen = Screen::Title;
+                }
+                false
+            }
+            Screen::Dead => {
+                draw_rectangle(0.0, 0.0, w, h, Color::new(0.5, 0.0, 0.0, 0.45));
+                let (bx, top, bw, bh) = self.menu_button_layout(3);
+                let gap = bh * 1.22;
+                ui::centered_text("Вы погибли!", w / 2.0, top - bh * 0.6, bh * 1.1, WHITE);
+                if self.mode == GameMode::Hardcore {
+                    ui::centered_text("В хардкоре только одна жизнь. Мир удалён.", w / 2.0, top + bh * 0.2, bh * 0.45, WHITE);
+                    if ui::button(Rect::new(bx, top + gap, bw, bh), "Новый мир", true) {
+                        self.screen = Screen::NewWorld;
+                    }
+                } else {
+                    if ui::button(Rect::new(bx, top + gap * 0.5, bw, bh), "Возродиться", true) {
+                        self.respawn();
+                    }
+                    if ui::button(Rect::new(bx, top + gap * 1.5, bw, bh), "Главное меню", true) {
+                        self.player.health = 20.0;
+                        self.player.hunger = 20.0;
+                        self.player.pos = self.spawn;
+                        self.save(false);
+                        self.screen = Screen::Title;
+                    }
+                }
+                false
+            }
+            Screen::Inventory | Screen::Table(_) | Screen::Furnace(_) | Screen::Chest(_) => {
+                self.container_screen();
+                false
+            }
+            Screen::Playing => false,
         }
     }
 
-    fn reset_world(&mut self) {
-        let keys: Vec<(i32, i32)> = self.world.chunks.keys().copied().collect();
-        for (cx, cz) in keys {
-            self.renderer.remove_chunk(ctx(), cx, cz);
+    // ------------------------------------------------------------ inventory screens
+
+    fn get_slot(&self, r: SlotRef) -> Slot {
+        match r {
+            SlotRef::Inv(i) => self.inv.slots[i],
+            SlotRef::Craft(i) => self.craft_grid[i],
+            SlotRef::Chest(i) => match self.screen {
+                Screen::Chest(p) => match self.world.block_entities.get(&p) {
+                    Some(BlockEntity::Chest(s)) => s[i],
+                    _ => None,
+                },
+                _ => None,
+            },
+            SlotRef::FurnIn | SlotRef::FurnFuel | SlotRef::FurnOut => match self.screen {
+                Screen::Furnace(p) => match self.world.block_entities.get(&p) {
+                    Some(BlockEntity::Furnace(f)) => match r {
+                        SlotRef::FurnIn => f.input,
+                        SlotRef::FurnFuel => f.fuel,
+                        _ => f.output,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            SlotRef::CraftOut => self.craft_result(),
+            SlotRef::Palette(i) => Some(Stack::new(i, i.max_stack())),
         }
-        let seed = noise::hash64(self.world.seed ^ (get_time() * 1e6) as u64);
-        self.world = World::new(seed);
-        self.spawn = find_spawn(&self.world);
-        self.player = Player::new(self.spawn);
-        self.time_of_day = 0.08;
-        let (pcx, pcz) = chunk_of(self.spawn.x as i32, self.spawn.z as i32);
-        for dz in -2..=2 {
-            for dx in -2..=2 {
-                self.world.load_chunk(pcx + dx, pcz + dz);
+    }
+
+    fn set_slot(&mut self, r: SlotRef, v: Slot) {
+        match r {
+            SlotRef::Inv(i) => self.inv.slots[i] = v,
+            SlotRef::Craft(i) => self.craft_grid[i] = v,
+            SlotRef::Chest(i) => {
+                if let Screen::Chest(p) = self.screen {
+                    if let Some(BlockEntity::Chest(s)) = self.world.block_entities.get_mut(&p) {
+                        s[i] = v;
+                    }
+                }
+            }
+            SlotRef::FurnIn | SlotRef::FurnFuel | SlotRef::FurnOut => {
+                if let Screen::Furnace(p) = self.screen {
+                    if let Some(BlockEntity::Furnace(f)) = self.world.block_entities.get_mut(&p) {
+                        match r {
+                            SlotRef::FurnIn => f.input = v,
+                            SlotRef::FurnFuel => f.fuel = v,
+                            _ => f.output = v,
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn grid_size(&self) -> usize {
+        if matches!(self.screen, Screen::Table(_)) { 3 } else { 2 }
+    }
+
+    fn craft_result(&self) -> Option<Stack> {
+        let n = self.grid_size();
+        craft(&self.craft_grid[..n * n], n, &self.recipes)
+    }
+
+    fn click_slot(&mut self, r: SlotRef, alt: bool) {
+        match r {
+            SlotRef::Palette(item) => {
+                if self.cursor.is_some() {
+                    self.cursor = None; // creative: clicking the palette deletes the held stack
+                } else {
+                    let n = if alt { 1 } else { item.max_stack() };
+                    self.cursor = Some(Stack::new(item, n));
+                }
+            }
+            SlotRef::CraftOut => {
+                let Some(res) = self.craft_result() else { return };
+                match &mut self.cursor {
+                    None => self.cursor = Some(res),
+                    Some(c) if c.item == res.item && c.count as u16 + res.count as u16 <= c.item.max_stack() as u16 => {
+                        c.count += res.count
+                    }
+                    _ => return,
+                }
+                let n = self.grid_size();
+                for i in 0..n * n {
+                    if let Some(s) = &mut self.craft_grid[i] {
+                        s.count -= 1;
+                        if s.count == 0 {
+                            self.craft_grid[i] = None;
+                        }
+                    }
+                }
+            }
+            SlotRef::FurnOut => {
+                let s = self.get_slot(r);
+                match (self.cursor, s) {
+                    (None, Some(st)) => {
+                        self.cursor = Some(st);
+                        self.set_slot(r, None);
+                    }
+                    (Some(mut c), Some(st)) if c.item == st.item => {
+                        let room = c.item.max_stack() - c.count;
+                        let n = room.min(st.count);
+                        c.count += n;
+                        self.cursor = Some(c);
+                        let left = st.count - n;
+                        self.set_slot(r, if left == 0 { None } else { Some(Stack { count: left, ..st }) });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                let s = self.get_slot(r);
+                match (self.cursor, s) {
+                    (None, None) => {}
+                    (None, Some(st)) => {
+                        if alt && st.count > 1 {
+                            let take = (st.count + 1) / 2;
+                            self.cursor = Some(Stack { count: take, ..st });
+                            self.set_slot(r, Some(Stack { count: st.count - take, ..st }));
+                        } else {
+                            self.cursor = Some(st);
+                            self.set_slot(r, None);
+                        }
+                    }
+                    (Some(c), None) => {
+                        if alt && c.count > 1 {
+                            self.set_slot(r, Some(Stack { count: 1, ..c }));
+                            self.cursor = Some(Stack { count: c.count - 1, ..c });
+                        } else {
+                            self.set_slot(r, Some(c));
+                            self.cursor = None;
+                        }
+                    }
+                    (Some(c), Some(st)) => {
+                        if c.item == st.item && st.item.max_stack() > 1 {
+                            let room = st.item.max_stack() - st.count;
+                            let n = if alt { 1.min(room) } else { room.min(c.count) };
+                            self.set_slot(r, Some(Stack { count: st.count + n, ..st }));
+                            let left = c.count - n;
+                            self.cursor = if left == 0 { None } else { Some(Stack { count: left, ..c }) };
+                        } else {
+                            self.set_slot(r, Some(c));
+                            self.cursor = Some(st);
+                        }
+                    }
+                }
             }
         }
-        self.message = Some((format!("Новый мир, сид {}", seed), 4.0));
+    }
+
+    fn container_screen(&mut self) {
+        let (w, h) = (screen_width(), screen_height());
+        draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.45));
+        let creative_inv = self.mode.creative() && self.screen == Screen::Inventory;
+        let palette = if creative_inv { Item::creative_list() } else { Vec::new() };
+        let cols = if creative_inv { 12 } else { 9 };
+        let top_rows: f32 = match self.screen {
+            Screen::Inventory if creative_inv => ((palette.len() + cols - 1) / cols) as f32,
+            Screen::Inventory => 2.0,
+            _ => 3.0,
+        };
+        let bottom_rows = if creative_inv { 1.0 } else { 4.3 };
+        let total_rows = top_rows + bottom_rows + 1.6;
+        let cell = 44.0f32.min((w - 40.0) / cols as f32).min((h - 16.0) / total_rows);
+        let pad = cell * 0.35;
+        let pw = cols as f32 * cell + pad * 2.0;
+        let ph = total_rows * cell + pad;
+        let px = w / 2.0 - pw / 2.0;
+        let py = (h / 2.0 - ph / 2.0).max(4.0);
+        ui::panel(Rect::new(px, py, pw, ph));
+
+        let title = match self.screen {
+            Screen::Inventory if creative_inv => "Творческий режим",
+            Screen::Inventory => "Создание",
+            Screen::Table(_) => "Верстак",
+            Screen::Furnace(_) => "Печь",
+            Screen::Chest(_) => "Сундук",
+            _ => "",
+        };
+        let ts = (cell * 0.45).min(20.0);
+        text::draw(title, px + pad, py + pad + ts * 0.6, ts, ui::PANEL_TEXT);
+        let close = Rect::new(px + pw - cell * 0.8 - 6.0, py + 6.0, cell * 0.8, cell * 0.6);
+        let mut slots: Vec<(Rect, SlotRef)> = Vec::new();
+        let top_y = py + pad + cell * 0.7;
+        let gx = px + pad;
+
+        match self.screen {
+            Screen::Inventory if creative_inv => {
+                for (i, it) in palette.iter().enumerate() {
+                    let r = Rect::new(gx + (i % cols) as f32 * cell, top_y + (i / cols) as f32 * cell, cell, cell);
+                    slots.push((r, SlotRef::Palette(*it)));
+                }
+                let hy = top_y + top_rows * cell + cell * 0.3;
+                let hx = px + pw / 2.0 - cell * 4.5;
+                for i in 0..9 {
+                    slots.push((Rect::new(hx + i as f32 * cell, hy, cell, cell), SlotRef::Inv(i)));
+                }
+            }
+            _ => {
+                let n = match self.screen {
+                    Screen::Inventory => 2,
+                    Screen::Table(_) => 3,
+                    _ => 0,
+                };
+                if n > 0 {
+                    let cx = px + pw / 2.0 - (n as f32 + 2.5) * cell / 2.0;
+                    for i in 0..n * n {
+                        let r = Rect::new(cx + (i % n) as f32 * cell, top_y + (i / n) as f32 * cell, cell, cell);
+                        slots.push((r, SlotRef::Craft(i)));
+                    }
+                    let ay = top_y + (n as f32 * cell) / 2.0;
+                    let ax = cx + n as f32 * cell + cell * 0.2;
+                    draw_triangle(vec2(ax + cell * 0.6, ay), vec2(ax, ay - cell * 0.25), vec2(ax, ay + cell * 0.25), ui::PANEL_TEXT);
+                    let out = Rect::new(ax + cell * 0.9, ay - cell * 0.6, cell * 1.2, cell * 1.2);
+                    slots.push((out, SlotRef::CraftOut));
+                }
+                if let Screen::Furnace(p) = self.screen {
+                    let cx = px + pw / 2.0 - cell * 2.0;
+                    slots.push((Rect::new(cx, top_y, cell, cell), SlotRef::FurnIn));
+                    slots.push((Rect::new(cx, top_y + cell * 2.0, cell, cell), SlotRef::FurnFuel));
+                    let out = Rect::new(cx + cell * 2.8, top_y + cell * 0.9, cell * 1.2, cell * 1.2);
+                    slots.push((out, SlotRef::FurnOut));
+                    if let Some(BlockEntity::Furnace(f)) = self.world.block_entities.get(&p) {
+                        // flame (fuel left) and arrow (progress)
+                        let fl = if f.burn_max > 0.0 { (f.burn / f.burn_max).clamp(0.0, 1.0) } else { 0.0 };
+                        let fr = Rect::new(cx + cell * 0.25, top_y + cell * 1.15, cell * 0.5, cell * 0.7);
+                        draw_rectangle(fr.x, fr.y, fr.w, fr.h, Color::new(0.4, 0.38, 0.36, 1.0));
+                        draw_rectangle(fr.x, fr.y + fr.h * (1.0 - fl), fr.w, fr.h * fl, Color::new(1.0, 0.55, 0.1, 1.0));
+                        let ax = cx + cell * 1.2;
+                        let ay = top_y + cell * 1.5;
+                        let pr = (f.progress / SMELT_TIME).clamp(0.0, 1.0);
+                        draw_rectangle(ax, ay - cell * 0.12, cell * 1.3, cell * 0.24, Color::new(0.4, 0.38, 0.36, 1.0));
+                        draw_rectangle(ax, ay - cell * 0.12, cell * 1.3 * pr, cell * 0.24, WHITE);
+                    }
+                }
+                if let Screen::Chest(_) = self.screen {
+                    for i in 0..27 {
+                        let r = Rect::new(gx + (i % 9) as f32 * cell, top_y + (i / 9) as f32 * cell, cell, cell);
+                        slots.push((r, SlotRef::Chest(i)));
+                    }
+                }
+                let iy = top_y + top_rows * cell + cell * 0.3;
+                for i in 0..27 {
+                    let r = Rect::new(gx + (i % 9) as f32 * cell, iy + (i / 9) as f32 * cell, cell, cell);
+                    slots.push((r, SlotRef::Inv(9 + i)));
+                }
+                let hy = iy + 3.0 * cell + cell * 0.3;
+                for i in 0..9 {
+                    slots.push((Rect::new(gx + i as f32 * cell, hy, cell, cell), SlotRef::Inv(i)));
+                }
+            }
+        }
+
+        // draw slots
+        let mut hovered: Option<SlotRef> = None;
+        for (r, sr) in &slots {
+            let inner = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
+            let over = ui::mouse_in(*r);
+            ui::slot_bg(inner, over && !self.touch.active);
+            if over {
+                hovered = Some(*sr);
+            }
+            if let Some(st) = self.get_slot(*sr) {
+                ui::draw_stack(&self.atlas_tex, &st, inner);
+            }
+        }
+
+        // "one at a time" toggle, handy on touch screens
+        let one = Rect::new(px + pw - cell * 3.2 - 6.0, py + 6.0, cell * 2.3, cell * 0.6);
+        let label = if self.one_mode { "По одному: да" } else { "По одному: нет" };
+        if ui::button(one, label, true) {
+            self.one_mode = !self.one_mode;
+        }
+        if ui::button(close, "X", true) {
+            self.close_screen();
+            return;
+        }
+
+        // clicks
+        let left = is_mouse_button_pressed(MouseButton::Left);
+        let right = is_mouse_button_pressed(MouseButton::Right);
+        if (left || right) && !ui::mouse_in(one) {
+            if let Some(sr) = hovered {
+                self.click_slot(sr, right || self.one_mode);
+            } else if !ui::mouse_in(Rect::new(px, py, pw, ph)) {
+                // dropping the held stack outside the window throws it
+                if let Some(c) = self.cursor.take() {
+                    if !self.mode.creative() {
+                        let p = self.player.eye() + self.player.look_dir() * 0.8;
+                        self.entities.spawn_drop(p, c);
+                    }
+                }
+            }
+        }
+
+        // held stack follows the pointer
+        let (mx, my) = mouse_position();
+        if let Some(c) = &self.cursor {
+            let r = Rect::new(mx - cell * 0.5, my - cell * 0.5, cell, cell);
+            ui::draw_stack(&self.atlas_tex, c, r);
+            if self.touch.active {
+                ui::tooltip(&c.item.name(), mx, my - cell * 0.4);
+            }
+        } else if let Some(sr) = hovered {
+            if !self.touch.active {
+                if let Some(st) = self.get_slot(sr) {
+                    ui::tooltip(&st.item.name(), mx, my);
+                }
+            }
+        }
     }
 }
 
-fn draw_crack(atlas: &Texture2D, p: (i32, i32, i32), tile_id: u16) {
+fn draw_crack(atlas: &Texture2D, p: Pos, tile_id: u16) {
     let (u0, v0, s) = mesher::tile_uv(tile_id);
     let e = 0.004;
     let mut vertices = Vec::new();
@@ -823,11 +1707,7 @@ fn draw_crack(atlas: &Texture2D, p: (i32, i32, i32), tile_id: u16) {
                 p.1 as f32 + (c[1] as f32 - 0.5) * (1.0 + e) + 0.5,
                 p.2 as f32 + (c[2] as f32 - 0.5) * (1.0 + e) + 0.5,
             );
-            vertices.push(macroquad::models::Vertex::new2(
-                pos,
-                vec2(u0 + cu as f32 * s, v0 + (1 - cv) as f32 * s),
-                WHITE,
-            ));
+            vertices.push(macroquad::models::Vertex::new2(pos, vec2(u0 + cu as f32 * s, v0 + (1 - cv) as f32 * s), WHITE));
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
@@ -836,16 +1716,95 @@ fn draw_crack(atlas: &Texture2D, p: (i32, i32, i32), tile_id: u16) {
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    let new_world = std::env::args().any(|a| a == "--new");
     text::init();
-    let mut game = Game::new(new_world);
-    game.set_grab(true);
+    let mut game = Game::new();
     prevent_quit();
-    // KUBORIA_SHOT=file.png renders a few seconds, saves a screenshot and exits (for testing)
+    // test hooks: KUBORIA_START=<mode 0..3> starts a new world, KUBORIA_SHOT=file.png saves a screenshot
     let shot = std::env::var("KUBORIA_SHOT").ok();
+    if let Ok(m) = std::env::var("KUBORIA_START") {
+        let mode = GameMode::from_u8(m.parse().unwrap_or(0));
+        game.new_world(mode, Difficulty::Normal);
+        game.screen = Screen::Playing;
+    }
+    // KUBORIA_TEST=mobs|inv|table|furnace: set up a scene for automated screenshots
+    match std::env::var("KUBORIA_TEST").as_deref() {
+        Ok("mobs") => {
+            let p = game.player.pos;
+            game.player.yaw = 0.0;
+            game.player.pitch = -0.1;
+            game.help_timer = 0.0;
+            let kinds = [MobKind::Boar, MobKind::Ghoul, MobKind::Spider, MobKind::Slime, MobKind::Guardian];
+            for (i, k) in kinds.iter().enumerate() {
+                let z = (i as f32 - 2.0) * 2.6;
+                let x = if *k == MobKind::Guardian { 12.0 } else { 6.0 };
+                let mut m = entity::Mob::new(*k, p + vec3(x, 0.5, z));
+                m.yaw = std::f32::consts::PI;
+                game.entities.mobs.push(m);
+            }
+            for (i, it) in [Item::block(Block::Furnace), Item::tool(items::ToolKind::Sword, 2), Item::APPLE].iter().enumerate() {
+                game.entities.spawn_drop(p + vec3(3.0, 1.0, i as f32 - 1.0), Stack::one(*it));
+            }
+            // clear a flat arena in front of the player
+            let (px, py, pz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+            for x in px - 2..px + 18 {
+                for z in pz - 9..pz + 10 {
+                    for y in py..py + 10 {
+                        game.world.set(x, y, z, Block::Air);
+                    }
+                    game.world.set(x, py - 1, z, Block::Grass);
+                }
+            }
+        }
+        Ok(t @ ("inv" | "table" | "furnace")) => {
+            let sample = [
+                Stack::new(Item::block(Block::Log), 12),
+                Stack::new(Item::block(Block::Cobble), 40),
+                Stack::one(Item::tool(items::ToolKind::Pickaxe, 1)),
+                Stack::one(Item::tool(items::ToolKind::Sword, 3)),
+                Stack::new(Item::COOKED_MEAT, 5),
+                Stack::new(Item::COAL, 9),
+                Stack::new(Item::IRON_INGOT, 3),
+                Stack::new(Item::block(Block::Chest), 1),
+                Stack::new(Item::GEM, 2),
+            ];
+            for (i, st) in sample.iter().enumerate() {
+                game.inv.slots[i] = Some(*st);
+                game.inv.slots[18 + i] = Some(*st);
+            }
+            game.player.health = 13.0;
+            game.player.hunger = 15.0;
+            let planks = Some(Stack::new(Item::block(Block::Planks), 3));
+            let stick = Some(Stack::new(Item::STICK, 2));
+            let pos = (0, 200, 0);
+            game.screen = match t {
+                "inv" => {
+                    game.craft_grid[0] = planks;
+                    game.craft_grid[2] = planks;
+                    Screen::Inventory
+                }
+                "table" => {
+                    game.craft_grid = [planks, planks, planks, None, stick, None, None, stick, None];
+                    Screen::Table(pos)
+                }
+                _ => {
+                    let f = Furnace {
+                        input: Some(Stack::new(Item::block(Block::IronOre), 4)),
+                        fuel: Some(Stack::new(Item::COAL, 3)),
+                        output: Some(Stack::new(Item::IRON_INGOT, 2)),
+                        burn: 40.0,
+                        burn_max: 80.0,
+                        progress: 2.5,
+                    };
+                    game.world.block_entities.insert(pos, BlockEntity::Furnace(f));
+                    Screen::Furnace(pos)
+                }
+            };
+        }
+        _ => {}
+    }
     let mut frame = 0u32;
     if let Ok(pose) = std::env::var("KUBORIA_POSE") {
-        // "dy,yaw,pitch,time" relative to spawn, for automated screenshots
+        // "dy,yaw,pitch,time"
         let v: Vec<f32> = pose.split(',').filter_map(|s| s.parse().ok()).collect();
         if v.len() == 4 {
             game.player.pos.y += v[0];
@@ -853,17 +1812,34 @@ async fn main() {
             game.player.yaw = v[1];
             game.player.pitch = v[2];
             game.time_of_day = v[3];
-            game.show_help = 0.0;
+            game.help_timer = 0.0;
         }
     }
 
     loop {
         frame += 1;
-
         let dt = get_frame_time().min(0.05);
-        game.time_of_day = (game.time_of_day + dt / DAY_LENGTH).fract();
-
-        game.handle_input(dt);
+        let (_, daylight, _) = game.sky();
+        let in_menu = matches!(game.screen, Screen::Title | Screen::NewWorld);
+        let frozen = in_menu || game.screen == Screen::Paused;
+        if !frozen || game.screen == Screen::Title {
+            game.time_of_day = (game.time_of_day + dt / DAY_LENGTH).fract();
+        }
+        if in_menu {
+            game.touch.update(false, false);
+            game.player.yaw += dt * 0.05;
+            game.player.pitch = -0.12;
+        } else {
+            game.handle_input(dt);
+            if !frozen {
+                game.survival_tick(dt);
+                game.world_tick(dt, daylight);
+            }
+        }
+        game.autosave_timer += dt;
+        if game.autosave_timer > 60.0 && !in_menu && game.screen != Screen::Dead {
+            game.save(false);
+        }
         game.stream_chunks();
         game.draw_world();
         game.draw_hud(dt);
@@ -874,10 +1850,9 @@ async fn main() {
                 break;
             }
         }
-
         if quit || is_quit_requested() {
-            if is_quit_requested() {
-                game.save();
+            if !in_menu && game.screen != Screen::Dead {
+                game.save(false);
             }
             break;
         }

@@ -4,16 +4,19 @@ use macroquad::prelude::*;
 use std::cell::RefCell;
 
 thread_local! {
-    static FONT: RefCell<Option<Font>> = const { RefCell::new(None) };
+    // leaked on purpose: dropping it after the GL context is gone crashes on exit
+    static FONT: RefCell<Option<&'static Font>> = const { RefCell::new(None) };
 }
 
 pub fn init() {
-    let font = load_ttf_font_from_bytes(include_bytes!("../assets/JetBrainsMono-Bold.ttf")).ok();
+    let font = load_ttf_font_from_bytes(include_bytes!("../assets/JetBrainsMono-Bold.ttf"))
+        .ok()
+        .map(|f| &*Box::leak(Box::new(f)));
     FONT.with(|f| *f.borrow_mut() = font);
 }
 
 fn with_font<R>(f: impl FnOnce(Option<&Font>) -> R) -> R {
-    FONT.with(|cell| f(cell.borrow().as_ref()))
+    FONT.with(|cell| f(*cell.borrow()))
 }
 
 pub fn draw(text: &str, x: f32, y: f32, size: f32, color: Color) {

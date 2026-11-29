@@ -19,6 +19,15 @@ pub struct Player {
     pub head_in_water: bool,
     pub sprinting: bool,
     bob: f32,
+    // survival
+    pub health: f32,
+    pub hunger: f32,
+    pub air: f32,
+    pub hurt_timer: f32,
+    /// highest point of the current fall
+    fall_peak: f32,
+    /// fall distance of the last landing, read and cleared by the game
+    pub landed_fall: f32,
 }
 
 pub struct Input {
@@ -42,6 +51,12 @@ impl Player {
             head_in_water: false,
             sprinting: false,
             bob: 0.0,
+            health: 20.0,
+            hunger: 20.0,
+            air: 10.0,
+            hurt_timer: 0.0,
+            fall_peak: pos.y,
+            landed_fall: 0.0,
         }
     }
 
@@ -137,6 +152,7 @@ impl Player {
         let guard_edges = input.sneak && self.on_ground && !self.flying;
 
         let delta = self.vel * dt;
+        let was_falling = !self.on_ground;
         self.on_ground = false;
         for axis in [1usize, 0, 2] {
             let mut np = self.pos;
@@ -168,8 +184,14 @@ impl Player {
                 self.pos = np;
             }
         }
-        if self.on_ground && self.flying {
-            self.flying = false;
+        // fall tracking: water and flying cancel a fall
+        if self.flying || self.in_water || self.on_ground && !was_falling {
+            self.fall_peak = self.pos.y;
+        } else if !self.on_ground {
+            self.fall_peak = self.fall_peak.max(self.pos.y);
+        } else {
+            self.landed_fall = (self.fall_peak - self.pos.y).max(0.0);
+            self.fall_peak = self.pos.y;
         }
         let hs = Vec2::new(self.vel.x, self.vel.z).length();
         if self.on_ground && hs > 0.5 {

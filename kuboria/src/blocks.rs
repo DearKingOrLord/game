@@ -33,9 +33,13 @@ pub enum Block {
     Clay,
     Obsidian,
     Snow,
+    CraftingTable,
+    Furnace,
+    Chest,
+    Altar,
 }
 
-pub const BLOCK_COUNT: u8 = 29;
+pub const BLOCK_COUNT: u8 = 33;
 
 /// Tile indices in the texture atlas (16x16 grid of tiles).
 pub mod tile {
@@ -72,6 +76,40 @@ pub mod tile {
     pub const CLAY: u16 = 30;
     pub const OBSIDIAN: u16 = 31;
     pub const CRACK0: u16 = 32; // 32..=39 crack stages
+    pub const TABLE_TOP: u16 = 40;
+    pub const TABLE_SIDE: u16 = 41;
+    pub const TABLE_FRONT: u16 = 42;
+    pub const FURNACE_FRONT: u16 = 43;
+    pub const FURNACE_SIDE: u16 = 44;
+    pub const FURNACE_TOP: u16 = 45;
+    pub const CHEST_FRONT: u16 = 46;
+    pub const CHEST_SIDE: u16 = 47;
+    pub const CHEST_TOP: u16 = 48;
+    pub const ALTAR_TOP: u16 = 49;
+    pub const ALTAR_SIDE: u16 = 50;
+    pub const MOB_SKIN: u16 = 51;
+    // item icons
+    pub const STICK: u16 = 64;
+    pub const COAL_ITEM: u16 = 65;
+    pub const IRON_INGOT: u16 = 66;
+    pub const GOLD_INGOT: u16 = 67;
+    pub const GEM: u16 = 68;
+    pub const RAW_MEAT: u16 = 69;
+    pub const COOKED_MEAT: u16 = 70;
+    pub const APPLE: u16 = 71;
+    pub const ROTTEN: u16 = 72;
+    pub const SLIMEBALL: u16 = 73;
+    pub const SILK: u16 = 74;
+    pub const GUARDIAN_CORE: u16 = 75;
+    pub const TOOLS: u16 = 80; // 80..96: kind * 4 + tier
+    // HUD icons
+    pub const HEART_FULL: u16 = 112;
+    pub const HEART_HALF: u16 = 113;
+    pub const HEART_EMPTY: u16 = 114;
+    pub const FOOD_FULL: u16 = 115;
+    pub const FOOD_HALF: u16 = 116;
+    pub const FOOD_EMPTY: u16 = 117;
+    pub const BUBBLE: u16 = 118;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,16 +159,16 @@ impl Block {
         match self {
             Block::Bedrock => -1.0,
             Block::TallGrass | Block::RedFlower | Block::YellowFlower => 0.0,
-            Block::Leaves | Block::Snow => 0.25,
-            Block::Glass | Block::Ice => 0.35,
-            Block::Grass | Block::Dirt | Block::Sand | Block::Gravel | Block::SnowGrass | Block::Clay => 0.55,
-            Block::Cactus => 0.4,
-            Block::Log | Block::Planks => 1.0,
-            Block::Stone | Block::Sandstone => 1.1,
-            Block::Cobble | Block::Brick | Block::StoneBrick => 1.3,
-            Block::CoalOre | Block::IronOre => 1.6,
-            Block::GoldOre | Block::Crystal => 2.0,
-            Block::Obsidian => 5.0,
+            Block::Leaves | Block::Snow => 0.3,
+            Block::Glass | Block::Ice => 0.45,
+            Block::Grass | Block::Dirt | Block::Sand | Block::Gravel | Block::SnowGrass | Block::Clay => 0.75,
+            Block::Cactus => 0.6,
+            Block::Log | Block::Planks | Block::CraftingTable | Block::Chest => 2.5,
+            Block::Stone | Block::Sandstone => 1.5,
+            Block::Cobble | Block::Brick | Block::StoneBrick | Block::Furnace => 2.0,
+            Block::CoalOre | Block::IronOre | Block::GoldOre | Block::Crystal => 3.0,
+            Block::Altar => 4.0,
+            Block::Obsidian => 10.0,
             _ => 0.5,
         }
     }
@@ -170,6 +208,10 @@ impl Block {
             Block::Clay => all(CLAY),
             Block::Obsidian => all(OBSIDIAN),
             Block::Snow => all(SNOW),
+            Block::CraftingTable => [TABLE_FRONT, TABLE_SIDE, TABLE_TOP, PLANKS, TABLE_FRONT, TABLE_SIDE],
+            Block::Furnace => [FURNACE_FRONT, FURNACE_SIDE, FURNACE_TOP, FURNACE_TOP, FURNACE_SIDE, FURNACE_SIDE],
+            Block::Chest => [CHEST_FRONT, CHEST_SIDE, CHEST_TOP, CHEST_TOP, CHEST_SIDE, CHEST_SIDE],
+            Block::Altar => tb(ALTAR_SIDE, ALTAR_TOP, OBSIDIAN),
         }
     }
 
@@ -204,14 +246,10 @@ impl Block {
             Block::Clay => "Глина",
             Block::Obsidian => "Обсидиан",
             Block::Snow => "Снег",
+            Block::CraftingTable => "Верстак",
+            Block::Furnace => "Печь",
+            Block::Chest => "Сундук",
+            Block::Altar => "Алтарь Стража",
         }
-    }
-
-    /// Blocks shown in the inventory screen.
-    pub fn placeable() -> Vec<Block> {
-        (1..BLOCK_COUNT)
-            .map(Block::from_u8)
-            .filter(|b| !matches!(b, Block::Bedrock))
-            .collect()
     }
 }

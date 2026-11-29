@@ -141,7 +141,9 @@ impl Renderer {
             &attrs,
             shader,
             PipelineParams {
-                depth_write: false,
+                // miniquad turns the depth *test* off when depth_write is false, which made water
+                // show through leaves and glass; translucent sections are sorted back to front anyway
+                depth_write: true,
                 color_blend: Some(BlendState::new(
                     Equation::Add,
                     BlendFactor::Value(BlendValue::SourceAlpha),

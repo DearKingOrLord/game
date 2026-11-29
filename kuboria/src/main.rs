@@ -1755,6 +1755,29 @@ async fn main() {
                 }
             }
         }
+        Ok("water") => {
+            // a wall of leaves and glass close to the player with a pond behind it
+            let p = game.player.pos;
+            game.player.yaw = 0.0;
+            game.player.pitch = -0.15;
+            game.help_timer = 0.0;
+            let (px, py, pz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+            for x in px - 2..px + 30 {
+                for z in pz - 15..pz + 16 {
+                    for y in py..py + 14 {
+                        game.world.set(x, y, z, Block::Air);
+                    }
+                    let pond = x > px + 6;
+                    game.world.set(x, py - 1, z, if pond { Block::Water } else { Block::Grass });
+                    game.world.set(x, py - 2, z, Block::Sand);
+                }
+            }
+            for z in pz - 4..pz + 5 {
+                for y in py..py + 4 {
+                    game.world.set(px + 3, y, z, if z < pz { Block::Leaves } else { Block::Glass });
+                }
+            }
+        }
         Ok(t @ ("inv" | "table" | "furnace")) => {
             let sample = [
                 Stack::new(Item::block(Block::Log), 12),

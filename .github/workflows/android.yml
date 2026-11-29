@@ -22,7 +22,13 @@ jobs:
           rustup default stable
           rustup target add aarch64-linux-android armv7-linux-androideabi
           rustc --version
-          echo "cargo on PATH: $(which cargo) $(cargo --version)"
+          cargo --version
+
+      # cargo-quad-apk in the image reads Cargo.lock with an old library that only knows
+      # lock file format 3; for crates.io-only dependencies formats 3 and 4 are the same
+      - name: Make Cargo.lock readable for cargo-quad-apk
+        working-directory: kuboria
+        run: sed -i 's/^version = 4$/version = 3/' Cargo.lock
 
       - name: Build APK
         working-directory: kuboria
